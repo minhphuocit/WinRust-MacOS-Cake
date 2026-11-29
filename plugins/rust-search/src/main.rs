@@ -8,6 +8,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 mod run;
+mod edit;
+mod clipboard;
 mod local_index;
 mod mft_index;
 use std::{
@@ -101,7 +103,7 @@ struct St {
     scale: f32,
     round_with_region: bool, // DWM could not round the corners (Windows 10): clip with a region instead
     fonts: [isize; 5],
-    text: Vec<u16>,
+    edit: edit::Editor,
     results: Vec<String>,
     top: usize, // first visible result
     sel: usize,
@@ -186,7 +188,7 @@ fn run_labels(line: &str, src: Option<run::Src>) -> (String, String) {
 fn target_height(s: &St) -> f32 {
     let p = |v: i32| v as f32 * s.scale;
     let rows = s.results.len().min(MAX_ROWS).max(1) as i32;
-    let base = if s.text.is_empty() && s.results.is_empty() { p(INPUT_H) } else { p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
+    let base = if s.edit.text.is_empty() && s.results.is_empty() { p(INPUT_H) } else { p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
     if s.menu.is_some() {
         base.max(p(INPUT_H + PAD + MENU_PAD * 2 + menu_len() as i32 * MENU_ITEM_H + 6))
     } else {
@@ -216,7 +218,7 @@ unsafe fn show(h: HWND, run: bool) {
         (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5)
     };
     st(|s| {
-        s.text.clear();
+        s.edit.reset(&[]);
         s.run = run;
         // Run mode opens on the recent history; search starts empty
         (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (vec![], vec![]) };
@@ -291,7 +293,7 @@ static ANSWER: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::
 
 unsafe fn refresh(h: HWND) {
     use std::sync::atomic::Ordering::SeqCst;
-    let q = st(|s| String::from_utf16_lossy(&s.text));
+    let q = st(|s| String::from_utf16_lossy(&s.edit.text));
     let seq = QUERY_SEQ.fetch_add(1, SeqCst) + 1;
     if q.trim().is_empty() {
         return apply_results(h, vec![]);
@@ -412,34 +414,31 @@ fn row_at(y: i32) -> Option<usize> {
 }
 
 unsafe fn on_char(h: HWND, c: u16) {
-    if c >= 0x20 && c != 0x7f && st(|s| s.menu.is_none()) {
-        st(|s| {
-            if s.text.len() < 200 {
-                s.text.push(c);
-            }
-        });
-        text_changed(h);
-    }
+    if st(|s| s.menu.is_none() && s.edit.input(c)) { edited(h, true); }
 }
 
-unsafe fn backspace(h: HWND, word: bool) {
-    st(|s| {
-        let drop_one = |t: &mut Vec<u16>| {
-            if let Some(c) = t.pop() {
-                if (0xDC00..0xE000).contains(&c) {
-                    t.pop(); // second half of a surrogate pair
-                }
-            }
-        };
-        drop_one(&mut s.text);
-        if word {
-            while s.text.last().is_some_and(|c| *c != 0x20) {
-                drop_one(&mut s.text);
-            }
+unsafe fn edited(h: HWND, changed: bool) {
+    st(|s| s.caret = true);
+    if changed { text_changed(h); } else { InvalidateRect(h, null(), 0); }
+}
+
+unsafe fn input_key(h: HWND, key: u16, ctrl: bool, shift: bool) -> bool {
+    let changed = match key {
+        0x41 if ctrl => { st(|s| s.edit.select_all()); false }
+        0x43 | 0x58 if ctrl => {
+            let data = st(|s| s.edit.text[s.edit.selection()].to_vec());
+            clipboard::copy(h, &data) && key == 0x58 && st(|s| s.edit.remove(false, false))
         }
-        s.caret = true;
-    });
-    text_changed(h);
+        0x56 if ctrl => clipboard::paste(h).is_some_and(|v| st(|s| s.edit.insert(&v))),
+        0x5a if ctrl => st(|s| s.edit.undo()),
+        VK_LEFT | VK_RIGHT => { st(|s| s.edit.step(key == VK_RIGHT, shift, ctrl)); false }
+        VK_HOME | VK_END => { st(|s| { let p = if key == VK_HOME {0} else {s.edit.text.len()}; s.edit.move_to(p, shift); }); false }
+        VK_BACK | VK_DELETE => st(|s| s.edit.remove(key == VK_DELETE, ctrl)),
+        VK_INSERT if ctrl => { let data = st(|s| s.edit.text[s.edit.selection()].to_vec()); clipboard::copy(h, &data); false }
+        VK_INSERT if shift => clipboard::paste(h).is_some_and(|v| st(|s| s.edit.insert(&v))),
+        _ => return false,
+    };
+    edited(h, changed); true
 }
 
 unsafe fn text_changed(h: HWND) {
@@ -448,10 +447,10 @@ unsafe fn text_changed(h: HWND) {
         // editing a file name: the results must stay put
     } else if st(|s| s.run) {
         // Run mode: history and folder entries are local and quick, no service to ask
-        let (res, src): (Vec<_>, Vec<_>) = st(|s| run::suggest(&String::from_utf16_lossy(&s.text), &run::history(), &s.programs)).into_iter().unzip();
+        let (res, src): (Vec<_>, Vec<_>) = st(|s| run::suggest(&String::from_utf16_lossy(&s.edit.text), &run::history(), &s.programs)).into_iter().unzip();
         apply_results(h, res);
         st(|s| s.run_src = src);
-    } else if st(|s| s.text.is_empty()) {
+    } else if st(|s| s.edit.text.is_empty()) {
         KillTimer(h, T_DEBOUNCE);
         st(|s| {
             s.results.clear();
@@ -551,6 +550,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
+            if input_key(h, wp as u16, ctrl, shift) { return 0; }
             match wp as u16 {
                 VK_ESCAPE => {
                     hide(h)
@@ -563,18 +563,17 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     }
                 }
                 0x71 => { show(h, !st(|s| s.run)); }, // F2: Search / Run
-                0x72 => { let q = st(|s| String::from_utf16_lossy(&s.text)); local_index::windows_search(&q); hide(h); }, // F3: Windows Search
+                0x72 => { let q = st(|s| String::from_utf16_lossy(&s.edit.text)); local_index::windows_search(&q); hide(h); }, // F3: Windows Search
                 0x74 if !st(|s| s.run) => refresh(h), // F5: continue bounded indexing
                 0x73 => { DestroyWindow(h); return 0; }, // F4: quit, including opt-in hotkey mode
                 VK_DOWN => move_sel(1),
                 VK_UP => move_sel(-1),
                 VK_NEXT => move_sel(MAX_ROWS as isize),
                 VK_PRIOR => move_sel(-(MAX_ROWS as isize)),
-                VK_BACK => backspace(h, ctrl),
                 VK_TAB if st(|s| s.run) => {
                     // completes the input with the selected row (a folder row ends in \, so its entries show next)
                     if let Some(r) = st(|s| s.results.get(s.sel).cloned()) {
-                        st(|s| (s.text, s.caret) = (r.encode_utf16().collect(), true));
+                        st(|s| { s.edit.select_all(); s.edit.insert(&r.encode_utf16().collect::<Vec<_>>()); s.caret = true; });
                         text_changed(h);
                     }
                 }
@@ -620,6 +619,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_LBUTTONUP => {
+            let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+            if st(|s| s.menu.is_none() && y >= 0 && y < (INPUT_H as f32 * s.scale) as i32) {
+                input_click(h, x, GetKeyState(VK_SHIFT as i32) < 0);
+                return 0;
+            }
 
             match menu_hit((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32) {
                 Some(Some(i)) => return { run_menu(h, i); 0 },
@@ -759,6 +763,8 @@ struct View {
     scale: f32,
     fonts: [isize; 5],
     text: Vec<u16>,
+    pos: usize,
+    selection: std::ops::Range<usize>,
     rows: Vec<(String, String, isize)>, // title, subtitle, icon
     total: usize,
     sel_f: f32,
@@ -806,18 +812,17 @@ static ICONS_DONE: std::sync::Mutex<Vec<(String, isize)>> = std::sync::Mutex::ne
 /// then open under the typed text instead of at the card's corner, hidden by it (#138).
 unsafe fn place_ime(h: HWND) {
     use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
-    let (scale, font, text) = st(|s| (s.scale, s.fonts[F_INPUT], s.text.clone()));
+    let (scale, font, text, pos) = st(|s| (s.scale, s.fonts[F_INPUT], s.edit.text.clone(), s.edit.pos));
     let p = |v: i32| (v as f32 * scale).round() as i32;
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let dc = GetDC(h);
     let old = SelectObject(dc, font as _);
-    let mut size: SIZE = zeroed();
-    GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+    let cx = input_width(dc, &text[..pos]);
+    let overflow = (cx - (rc.right - p(24) - p(58) - p(4))).max(0);
     SelectObject(dc, old);
     ReleaseDC(h, dc);
-    // the same spot draw() puts the caret: the end of the text, kept inside the input area
-    let x = (p(58) + size.cx + p(2)).min(rc.right - p(24));
+    let x = p(58) + cx - overflow + p(2);
     let (top, bottom) = (p(INPUT_H) / 2 - p(14), p(INPUT_H) / 2 + p(14));
     let imc = ImmGetContext(h);
     if imc.is_null() {
@@ -877,7 +882,9 @@ unsafe fn paint(h: HWND) {
     let v = st(|s| View {
         scale: s.scale,
         fonts: s.fonts,
-        text: s.text.clone(),
+        text: s.edit.text.clone(),
+        pos: s.edit.pos,
+        selection: s.edit.selection(),
         rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
             let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
             (a, b, s.icons.get(p).copied().unwrap_or(0))
@@ -939,6 +946,32 @@ unsafe fn text(dc: HDC, font: isize, c: Rgb, mut r: RECT, s: &str, flags: u32) {
     SelectObject(dc, old);
 }
 
+unsafe fn input_click(h: HWND, x: i32, extend: bool) {
+    let (scale, font, text, pos) = st(|s| (s.scale, s.fonts[F_INPUT], s.edit.text.clone(), s.edit.pos));
+    let p = |v: i32| (v as f32 * scale).round() as i32;
+    let mut rc: RECT = zeroed(); GetClientRect(h, &mut rc);
+    let dc = GetDC(h); if dc.is_null() { return; }
+    let old = SelectObject(dc, font as _);
+    let cx = input_width(dc, &text[..pos]);
+    let overflow = (cx - (rc.right - p(24) - p(58) - p(4))).max(0);
+    let target = (x - p(58) + overflow).max(0);
+    let (mut lo, mut hi) = (0, text.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if input_width(dc, &text[..mid]) < target { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo > 0 && (target - input_width(dc, &text[..lo-1])).abs() < (input_width(dc, &text[..lo]) - target).abs() { lo -= 1; }
+    SelectObject(dc, old); ReleaseDC(h, dc);
+    st(|s| s.edit.move_to(lo, extend)); edited(h, false);
+}
+
+unsafe fn input_width(dc: HDC, t: &[u16]) -> i32 {
+    if t.is_empty() { return 0; }
+    let mut size: SIZE = zeroed();
+    GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32, &mut size);
+    size.cx
+}
+
 unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let s = v.scale;
     let p = |x: i32| (x as f32 * s).round() as i32;
@@ -969,16 +1002,21 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站") } else { "Search files and apps  ·  F2 Run / F5 more" };
         text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
     } else {
-        let mut size: SIZE = zeroed();
         let old = SelectObject(dc, v.fonts[F_INPUT] as _);
-        GetTextExtentPoint32W(dc, v.text.as_ptr(), v.text.len() as i32, &mut size);
+        let cx = input_width(dc, &v.text[..v.pos]);
+        let sl = input_width(dc, &v.text[..v.selection.start]);
+        let sr = input_width(dc, &v.text[..v.selection.end]);
         SelectObject(dc, old);
-        let overflow = (size.cx - (area.right - area.left - p(4))).max(0); // keep the end (caret) in view
+        let overflow = (cx - (area.right - area.left - p(4))).max(0);
+        let x = area.left - overflow;
         let saved = SaveDC(dc);
         IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
-        text(dc, v.fonts[F_INPUT], c_text(), RECT { left: area.left - overflow, ..area }, &shown, DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
+        if !v.selection.is_empty() {
+            fill(dc, x + sl, mid - p(15), x + sr, mid + p(15), c_sel());
+        }
+        text(dc, v.fonts[F_INPUT], c_text(), RECT { left: x, ..area }, &shown, DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
         if v.caret {
-            fill(dc, area.left - overflow + size.cx + p(2), mid - p(13), area.left - overflow + size.cx + p(4), mid + p(13), c_accent());
+            fill(dc, x + cx + p(1), mid - p(13), x + cx + p(3), mid + p(13), c_accent());
         }
         RestoreDC(dc, saved);
     }
@@ -1084,7 +1122,7 @@ fn main() {
         show(main, run_mode);
         if !run_mode {
             if let Some(q) = std::env::args().skip_while(|a| a != "--query").nth(1) {
-                st(|s| s.text = q.encode_utf16().take(200).collect());
+                st(|s| s.edit.reset(&q.encode_utf16().collect::<Vec<_>>()));
                 refresh(main);
             }
         }

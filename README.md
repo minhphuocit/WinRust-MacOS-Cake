@@ -1,4 +1,4 @@
-# CakeTools v1.0.0
+# CakeTools v1.0.1
 
 Standalone Windows tools derived from WinRust MacOS Cake v1.2.0. Windows Explorer remains the system shell. No installer, ShellCore, Topbar, Explorer replacement or Settings replacement.
 
@@ -15,7 +15,7 @@ Standalone Windows tools derived from WinRust MacOS Cake v1.2.0. Windows Explore
 - Ctrl + Shift + Enter: run as administrator (standard Windows elevation).
 - Right-click: Open, Show in folder, Run as administrator.
 - Search publishes app results early, ranks applications ahead of files, deduplicates app shortcuts and reports launch errors.
-- Run mode and Task Manager retain the previously tested behavior.
+- Search and Run support Ctrl+C/V/X/A/Z, selection with Shift+arrow keys, Home/End, and Ctrl+arrow word navigation. Task Manager is unchanged.
 
 ## Build (Windows, PowerShell 5.1)
 
