@@ -12,6 +12,7 @@ mod edit;
 mod clipboard;
 mod local_index;
 mod mft_index;
+mod settings_catalog;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -155,6 +156,7 @@ fn is_app(path: &str) -> bool {
 /// (title, subtitle) for a result row.
 fn labels(path: &str) -> (String, String) {
     use winrust_common::t;
+    if let Some(title) = settings_catalog::title(path) { return (title.into(), "Settings".into()); }
     let (dir, file) = path.rsplit_once('\\').unwrap_or(("", path));
     if is_app(path) {
         (
@@ -189,8 +191,8 @@ fn target_height(s: &St) -> f32 {
     let p = |v: i32| v as f32 * s.scale;
     let rows = s.results.len().min(MAX_ROWS).max(1) as i32;
     let base = if s.edit.text.is_empty() && s.results.is_empty() { p(INPUT_H) } else { p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
-    if s.menu.is_some() {
-        base.max(p(INPUT_H + PAD + MENU_PAD * 2 + menu_len() as i32 * MENU_ITEM_H + 6))
+    if let Some(menu) = &s.menu {
+        base.max(p(INPUT_H + PAD + MENU_PAD * 2 + menu_labels(&menu.path).len() as i32 * MENU_ITEM_H + 6))
     } else {
         base
     }
@@ -298,18 +300,19 @@ unsafe fn refresh(h: HWND) {
     if q.trim().is_empty() {
         return apply_results(h, vec![]);
     }
+    let settings = settings_catalog::matches(&q);
+    if !settings.is_empty() { apply_results(h, settings.clone()); }
     let hw = h as isize;
     std::thread::spawn(move || {
         // Continue a few bounded slices; cancel immediately on another query/close.
         // Only post a new result set when it changed, avoiding selection resets.
         // Publish Start Menu apps before traversing user files or NTFS metadata.
-        let apps = local_index::quick_apps(&q, seq);
+        let apps = local_index::ranked(&q, settings.into_iter().chain(local_index::quick_apps(&q, seq)));
         if QUERY_SEQ.load(SeqCst) != seq { return; }
         let mut previous: Option<Vec<String>> = None;
         if !apps.is_empty() {
             previous = Some(apps.clone());
-            *ANSWER.lock().unwrap() = Some((seq, apps.clone()));
-            unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
+            publish_results(hw, seq, apps.clone());
         }
         for _ in 0..6 {
             if QUERY_SEQ.load(SeqCst) != seq { break; }
@@ -318,13 +321,21 @@ unsafe fn refresh(h: HWND) {
             if QUERY_SEQ.load(SeqCst) != seq { break; }
             if previous.as_ref() != Some(&res) {
                 previous = Some(res.clone());
-                *ANSWER.lock().unwrap() = Some((seq, res));
-                unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
+                publish_results(hw, seq, res);
             }
             if !more { break; }
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
     });
+}
+
+// Serialize publication and reject stale answers while holding the result lock.
+fn publish_results(hw: isize, seq: u64, results: Vec<String>) {
+    let mut answer = ANSWER.lock().unwrap();
+    if QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
+    *answer = Some((seq, results));
+    drop(answer);
+    unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0); }
 }
 
 unsafe fn apply_results(h: HWND, res: Vec<String>) {
@@ -350,6 +361,8 @@ unsafe fn open_with_verb(h: HWND, reveal: bool, admin: bool) {
         return run_selected(h, false); // explicit Run, without automatic elevation
     }
     let Some(p) = st(|s| if s.rename.is_some() { None } else { s.results.get(s.sel).cloned() }) else { return };
+    let settings = settings_catalog::title(&p).is_some();
+    if settings && (reveal || admin) { return; } // a URI is not a file or elevated executable
     if reveal {
         hide(h);
         local_index::reveal(&p);
@@ -539,7 +552,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     k @ (VK_UP | VK_DOWN) => {
                         st(|s| {
                             if let Some(m) = s.menu.as_mut() {
-                                m.hot = if k == VK_DOWN { (m.hot + 1) % menu_len() } else { (m.hot + menu_len() - 1) % menu_len() };
+                                let count = menu_labels(&m.path).len();
+                                m.hot = if k == VK_DOWN { (m.hot + 1) % count } else { (m.hot + count - 1) % count };
                             }
                         });
                         InvalidateRect(h, null(), 0);
@@ -686,8 +700,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 // ---------------------------------------------------------------- right-click actions
 
-fn menu_labels() -> [&'static str; 3] { ["Open", "Show in folder", "Run as administrator"] }
-fn menu_len() -> usize { menu_labels().len() }
+fn menu_labels(path: &str) -> &'static [&'static str] {
+    if settings_catalog::title(path).is_some() { &["Open"] }
+    else { &["Open", "Show in folder", "Run as administrator"] }
+}
 const MENU_W: i32 = 270;
 const MENU_ITEM_H: i32 = 32;
 const MENU_PAD: i32 = 6;
@@ -710,7 +726,7 @@ unsafe fn ask_box(h: HWND, text: &str, flags: u32) -> i32 {
 
 fn menu_rect(s: &St, m: &MenuSt) -> (i32, i32, i32, i32) {
     let p = |v: i32| (v as f32 * s.scale).round() as i32;
-    let (w, h) = (p(MENU_W), p(MENU_PAD) * 2 + menu_len() as i32 * p(MENU_ITEM_H));
+    let (w, h) = (p(MENU_W), p(MENU_PAD) * 2 + menu_labels(&m.path).len() as i32 * p(MENU_ITEM_H));
     let l = m.x.min(p(W) - w - p(6)).max(p(6));
     let t = m.y.min(s.height.round() as i32 - h - p(6)).max(0);
     (l, t, l + w, t + h)
@@ -722,7 +738,7 @@ fn menu_hit(x: i32, y: i32) -> Option<Option<usize>> {
         let m = s.menu.as_ref()?;
         let (l, t, r, b) = menu_rect(s, m);
         let p = |v: i32| (v as f32 * s.scale).round() as i32;
-        Some((x >= l && x < r && y >= t && y < b).then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(menu_len() - 1)))
+        Some((x >= l && x < r && y >= t && y < b).then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(menu_labels(&m.path).len() - 1)))
     })
 }
 
@@ -765,12 +781,13 @@ struct View {
     text: Vec<u16>,
     pos: usize,
     selection: std::ops::Range<usize>,
-    rows: Vec<(String, String, isize)>, // title, subtitle, icon
+    rows: Vec<(String, String, isize, bool)>, // title, subtitle, icon, settings
     total: usize,
     sel_f: f32,
     caret: bool,
     renaming: bool,
-    menu: Option<(i32, i32, usize)>, // left, top, hot item
+    menu: Option<(i32, i32, usize, &'static [&'static str])>, // left, top, hot item, actions
+    selected_settings: bool,
     run: bool,
 }
 
@@ -851,7 +868,7 @@ unsafe fn ensure_icons(h: HWND) {
     });
     // a pending path is cached as 0 at once, so it is asked for only once even if its worker never returns
     let need: Vec<String> = st(|s| {
-        let need: Vec<String> = s.results.iter().skip(s.top).take(MAX_ROWS).filter(|p| !s.icons.contains_key(*p)).cloned().collect();
+        let need: Vec<String> = s.results.iter().skip(s.top).take(MAX_ROWS).filter(|p| (s.run || settings_catalog::title(p).is_none()) && !s.icons.contains_key(*p)).cloned().collect();
         need.iter().for_each(|p| _ = s.icons.insert(p.clone(), 0));
         need
     });
@@ -861,19 +878,15 @@ unsafe fn ensure_icons(h: HWND) {
     let hw = h as isize;
     std::thread::spawn(move || unsafe {
         use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         for p in need {
             let mut fi: SHFILEINFOW = zeroed();
             let path = wide(&icon_path(&p));
             SHGetFileInfoW(path.as_ptr(), 0x80, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
-            if fi.hIcon.is_null() {
-                // no icon of its own (unregistered type, vanished file): the generic one for that extension
-                SHGetFileInfoW(path.as_ptr(), 0x80, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
-            }
             ICONS_DONE.lock().unwrap().push((p, fi.hIcon as isize));
             PostMessageW(hw as HWND, WM_ICONS, 0, 0); // each icon shows as soon as it is ready
         }
-        windows_sys::Win32::System::Com::CoUninitialize();
+        if hr >= 0 { windows_sys::Win32::System::Com::CoUninitialize(); }
     });
 }
 
@@ -887,7 +900,7 @@ unsafe fn paint(h: HWND) {
         selection: s.edit.selection(),
         rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
             let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
-            (a, b, s.icons.get(p).copied().unwrap_or(0))
+            (a, b, s.icons.get(p).copied().unwrap_or(0), !s.run && settings_catalog::title(p).is_some())
         }).collect(),
         total: s.results.len(),
         sel_f: s.sel_f,
@@ -895,9 +908,10 @@ unsafe fn paint(h: HWND) {
         renaming: s.rename.is_some(),
         menu: s.menu.as_ref().map(|m| {
             let (l, t, ..) = menu_rect(s, m);
-            (l, t, m.hot)
+            (l, t, m.hot, menu_labels(&m.path))
         }),
         run: s.run,
+        selected_settings: !s.run && s.results.get(s.sel).is_some_and(|p| settings_catalog::title(p).is_some()),
     });
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(h, &mut ps);
@@ -999,7 +1013,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let area = RECT { left: p(58), top: mid - p(18), right: w - p(24), bottom: mid + p(18) };
     let shown = String::from_utf16_lossy(&v.text);
     if v.text.is_empty() {
-        let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站") } else { "Search files and apps  ·  F2 Run / F5 more" };
+        let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站") } else { "Search apps, settings and files  ·  F2 Run / F5 more" };
         text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
     } else {
         let old = SelectObject(dc, v.fonts[F_INPUT] as _);
@@ -1034,10 +1048,12 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         return;
     }
 
-    for (i, (name, sub, icon)) in v.rows.iter().enumerate() {
+    for (i, (name, sub, icon, settings)) in v.rows.iter().enumerate() {
         let y0 = rows_top + (i as f32 * row_h) as i32;
         let isz = p(28);
-        if *icon != 0 {
+        if *settings {
+            text(dc, v.fonts[F_ICON], c_accent(), RECT { left: p(PAD + 16), top: y0, right: p(PAD + 44), bottom: y0 + row_h as i32 }, "\u{E713}", DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        } else if *icon != 0 {
             DrawIconEx(dc, p(PAD + 16), y0 + (row_h as i32 - isz) / 2, *icon as _, isz, isz, 0, null_mut(), DI_NORMAL);
         }
         let (left, right) = (p(PAD + 16 + 28 + 14), w - p(PAD + 14));
@@ -1053,6 +1069,8 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         RECT { left: p(PAD + 16), top: foot_y + p(4), right: w - p(PAD + 14), bottom: foot_y + p(FOOT_H) },
         &if v.run {
             winrust_common::t!("{21B5} выполнить     Ctrl+Shift+{21B5} от администратора     Tab дополнить     Esc закрыть", "\u{21B5} run     Tab complete     Esc close", ja: "{21B5} 実行     Ctrl+Shift+{21B5} 管理者として実行     Tab 補完     Esc 閉じる", pt: "{21B5} executar     Ctrl+Shift+{21B5} como administrador     Tab completar     Esc fechar", zh: "↵ 运行     Ctrl+Shift+↵ 以管理员身份运行     Tab 补全     Esc 关闭").to_string()
+        } else if v.selected_settings {
+            "↑↓ select     ↵ open Settings     Right-click menu     Esc close".to_string()
         } else if v.renaming {
             winrust_common::t!("Новое имя     ↵ переименовать     Esc отмена", "Type the new name     \u{21B5} rename     Esc cancel", ja: "新しい名前     ↵ 名前の変更     Esc キャンセル", pt: "Novo nome     ↵ renomear     Esc cancelar", zh: "新名称     ↵ 重命名     Esc 取消").to_string()
         } else {
@@ -1061,9 +1079,9 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         DT_SINGLELINE | DT_VCENTER,
     );
 
-    if let Some((l, t, hot)) = v.menu {
+    if let Some((l, t, hot, actions)) = v.menu {
         let (mw, pad, ih) = (p(MENU_W), p(MENU_PAD), p(MENU_ITEM_H));
-        let mh = pad * 2 + menu_len() as i32 * ih;
+        let mh = pad * 2 + actions.len() as i32 * ih;
         let mut g: *mut GpGraphics = null_mut();
         GdipCreateFromHDC(dc, &mut g);
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -1071,7 +1089,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         round_rect(g, (l + 1) as f32, (t + 1) as f32, (mw - 2) as f32, (mh - 2) as f32, 9.0 * s, c_menu_bg());
         round_rect(g, (l + pad) as f32, (t + pad + hot as i32 * ih) as f32, (mw - 2 * pad) as f32, ih as f32, 7.0 * s, c_menu_hot());
         GdipDeleteGraphics(g);
-        for (i, label) in menu_labels().iter().enumerate() {
+        for (i, label) in actions.iter().enumerate() {
             let y0 = t + pad + i as i32 * ih;
             let c = c_text();
             text(dc, v.fonts[F_PATH], c, RECT { left: l + pad + p(12), top: y0, right: l + mw - pad, bottom: y0 + ih }, label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);

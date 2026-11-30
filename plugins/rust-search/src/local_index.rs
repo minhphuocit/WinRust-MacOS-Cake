@@ -60,7 +60,7 @@ pub fn quick_apps(q: &str, seq: u64) -> Vec<String> {
 }
 
 pub fn ranked(q: &str, paths: impl IntoIterator<Item = String>) -> Vec<String> {
-    let query = q.trim().to_lowercase();
+    let query = q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let mut seen = HashSet::new();
     let mut apps = HashSet::new();
     let mut results: Vec<String> = paths.into_iter().filter(|p| {
@@ -68,10 +68,15 @@ pub fn ranked(q: &str, paths: impl IntoIterator<Item = String>) -> Vec<String> {
         !super::is_app(p) || apps.insert(p.rsplit('\\').next().unwrap_or(p).to_lowercase())
     }).collect();
     results.sort_by_cached_key(|p| {
+        if let Some(title) = super::settings_catalog::title(p) {
+            let quality = super::settings_catalog::rank(p, &query).unwrap_or(6);
+            // Exact Settings names and aliases precede apps; partial pages stay below exact apps.
+            return (0u8, quality, title.len(), title.to_lowercase());
+        }
         let name = p.rsplit('\\').next().unwrap_or(p).to_lowercase();
         let title = name.strip_suffix(".lnk").unwrap_or(&name);
         let quality = if title == query { 0 } else if title.starts_with(&query) { 1 } else if title.split_whitespace().any(|word| word == query) { 2 } else { 3 };
-        (!super::is_app(p), quality, title.len(), name)
+        (if super::is_app(p) { 0u8 } else { 1u8 }, quality, title.len(), name)
     });
     results.truncate(RESULT_CAP);
     results
@@ -80,6 +85,12 @@ pub fn ranked(q: &str, paths: impl IntoIterator<Item = String>) -> Vec<String> {
 #[cfg(test)]
 mod quick_tests {
     use super::*;
+    #[test]
+    fn settings_precede_files() {
+        let file = r"C:\Users\A\Documents\graphic settings.txt".to_owned();
+        let page = "ms-settings:display-advancedgraphics".to_owned();
+        assert_eq!(ranked("graphic settings", [file.clone(), page.clone()]), vec![page, file]);
+    }
     #[test]
     fn apps_precede_folders_and_duplicate_shortcuts_collapse() {
         let a = r"C:\Users\A\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Windows PowerShell.lnk".to_string();

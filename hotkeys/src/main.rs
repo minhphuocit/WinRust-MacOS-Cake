@@ -28,6 +28,24 @@ impl Action {
 }
 static QUEUE: OnceLock<SyncSender<Action>> = OnceLock::new();
 static HELD: AtomicU32 = AtomicU32::new(0);
+// Low-level hook runs on the message-loop thread; no additional polling or timer.
+// Bits 0/1: physical left/right Win held. Bit 2: another key participated.
+static WIN_STATE: AtomicU32 = AtomicU32::new(0);
+fn win_transition(state: u32, vk: u32, down: bool, other_modifier: bool) -> (u32, bool) {
+    let bit = match vk { 0x5b => 1, 0x5c => 2, _ => 0 };
+    if bit == 0 {
+        return (if down && state & 3 != 0 { state | 4 } else { state }, false);
+    }
+    if down {
+        if state & bit != 0 { return (state, false); } // autorepeat
+        let chord = state & 3 != 0 || other_modifier;
+        return (state | bit | if chord { 4 } else { 0 }, false);
+    }
+    if state & bit == 0 { return (state, false); } // hook started mid-press
+    let suppress = state == bit && !other_modifier;
+    let remaining = state & !bit;
+    (if remaining & 3 == 0 { 0 } else { remaining | 4 }, suppress)
+}
 
 fn log(root: &Path, message: &str) {
     // No keystrokes, input text, window titles or other personal data are logged.
@@ -47,6 +65,20 @@ fn consume_win_release() {
     }
     unsafe { SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
 }
+// Queue the menu-mask key and replacement Win key-up in one ordered SendInput batch.
+// Forward the physical release if injection fails (e.g. UIPI blocks it).
+fn suppress_standalone_win(vk: u32) -> bool {
+    let mut inputs: [INPUT; 3] = unsafe { std::mem::zeroed() };
+    for (i, input) in inputs.iter_mut().enumerate() {
+        input.r#type = INPUT_KEYBOARD;
+        input.Anonymous.ki = KEYBDINPUT {
+            wVk: if i == 2 { vk as u16 } else { 0xE8 }, wScan: 0,
+            dwFlags: match i { 0 => 0, 1 => KEYEVENTF_KEYUP, _ => KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY },
+            time: 0, dwExtraInfo: 0,
+        };
+    }
+    unsafe { SendInput(3, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) == 3 }
+}
 fn matches_modifiers(action: Action, win: bool, ctrl: bool, shift: bool, alt: bool) -> bool {
     if action == Action::TaskManager { !win && ctrl && shift && !alt }
     else { win && !ctrl && !shift && !alt }
@@ -55,6 +87,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 && l != 0 {
         let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
         if k.flags & LLKHF_INJECTED == 0 {
+            let msg = w as u32;
+            if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let win_key = matches!(k.vkCode, 0x5b | 0x5c);
+                let modifier = win_key && (pressed(VK_CONTROL) || pressed(VK_SHIFT) || pressed(VK_MENU));
+                let (state, suppress) = win_transition(WIN_STATE.load(Relaxed), k.vkCode, down, modifier);
+                WIN_STATE.store(state, Relaxed);
+                if suppress && suppress_standalone_win(k.vkCode) { return 1; }
+                // A failed injection passes the physical Win release through.
+            }
             if let Some(action) = Action::from_vk(k.vkCode) {
                 let bit = action.bit();
                 let msg = w as u32;
@@ -105,7 +147,7 @@ fn run(root: PathBuf) -> Result<(), String> {
         unsafe { CloseHandle(mutex); }
         return Err(format!("SetWindowsHookExW error {err}"));
     }
-    log(&root, "RUNNING: Win+S/R; Ctrl+Shift+Esc. Use Stop script to restore stock hotkeys.");
+    log(&root, "RUNNING: Win+S/R; Ctrl+Shift+Esc; standalone Win suppressed. Use Stop script to restore stock hotkeys.");
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     let result = loop {
         let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -145,6 +187,26 @@ mod tests {
                     m == if a==Action::TaskManager {6} else {1});
             }
         }
+    }
+    #[test] fn standalone_win_only() {
+        for key in [0x5b, 0x5c] {
+            let (s, block) = win_transition(0, key, true, false);
+            assert!(!block);
+            assert_eq!(win_transition(s, key, true, false), (s, false));
+            assert_eq!(win_transition(s, key, false, false), (0, true));
+            for other in [0x45, 0x44, 0x53, 0x52, 0x10, 0x4c] {
+                let (chord, _) = win_transition(s, other, true, false);
+                assert_eq!(win_transition(chord, key, false, false), (0, false));
+            }
+            let (s, _) = win_transition(0, key, true, true);
+            assert_eq!(win_transition(s, key, false, false), (0, false));
+        }
+        assert_eq!(win_transition(0, 0x5b, false, false), (0, false));
+        let (s, _) = win_transition(0, 0x5b, true, false);
+        let (s, _) = win_transition(s, 0x5c, true, false);
+        let (s, block) = win_transition(s, 0x5b, false, false);
+        assert!(!block);
+        assert_eq!(win_transition(s, 0x5c, false, false), (0, false));
     }
     #[test] fn distinct_bits() { assert_eq!(Action::Search.bit()|Action::Run.bit()|Action::TaskManager.bit(),7); }
 }

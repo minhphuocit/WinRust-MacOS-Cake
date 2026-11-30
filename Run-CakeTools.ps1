@@ -15,7 +15,7 @@ function StartHelper {
         Start-Sleep -Milliseconds 800
         if ($p.HasExited) { throw 'Hotkey helper exited. Check cake-hotkeys.log.' }
     }
-    Write-Host 'Hotkey helper started. Test Win+S, Win+R, Ctrl+Shift+Esc.'
+    Write-Host 'Hotkey helper started. Test standalone Win, Win+S, Win+R, Ctrl+Shift+Esc and Win+Shift+S.'
 }
 switch ($Mode) {
     'Start' { StartHelper }
@@ -23,7 +23,7 @@ switch ($Mode) {
     'Enable' {
         StartHelper
         $ws=New-Object -ComObject WScript.Shell
-        $s=$ws.CreateShortcut($link); $s.TargetPath=$exe; $s.WorkingDirectory=$PSScriptRoot; $s.Description='CakeTools three keyboard shortcuts'; $s.Save()
+        $s=$ws.CreateShortcut($link); $s.TargetPath=$exe; $s.WorkingDirectory=$PSScriptRoot; $s.Description='CakeTools keyboard shortcuts'; $s.Save()
         Write-Host "Startup shortcut created: $link"
     }
     'Disable' {

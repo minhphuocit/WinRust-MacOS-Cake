@@ -8,3 +8,5 @@
 - v1.1.0 adds a new read-only NTFS metadata enumerator based on documented Microsoft FSCTL_ENUM_USN_DATA, a bounded local fallback, and a native Rust self-extracting Setup launcher using PowerShell/WinForms. It does not incorporate the upstream raw-sector scanner or automatically elevate Search.
 
 - v1.2.0 replaces the wallpaper backdrop with a DWM accent request and alpha-aware custom-pane buffers, adds selectable per-user install location and an integrated Task Manager hotkey in ReShell and a default WinRustOS install directory. Stock Windows shell and taskmgr remain installed.
+
+- CakeTools v1.0.1–v1.0.2: standalone Search/Run, Task Manager and hotkey helper only. ReShell, Setup and Topbar references above are historical, not included in the current distribution. Settings catalog uses documented Microsoft URI identifiers; original notices remain intact.
