@@ -1,50 +1,47 @@
-# CakeTools v1.0.4 — Search & Run Lite
+# CakeTools v1.0.5 — Search & Run Lite
 
-Native, portable Win32 tools for Windows 11 x64. Explorer remains the Windows shell. Two executables: `cake-hotkeys.exe` and `rust-search.exe` (shared Search/Run UI). No custom Task Manager, service, scheduled task, driver or permanent graphics window.
+Portable native Win32 tools for Windows 11 x64. Two executables: `cake-hotkeys.exe` (manual launcher) and `rust-search.exe` (on-demand Search/Run UI). Explorer and the original Windows Task Manager remain intact. No custom Task Manager, background service, scheduled task, driver or Startup registration.
 
 | Shortcut | Action |
 |---|---|
-| Win+S | Search apps, Windows Settings and files |
-| Win+R | Run command, path, URL or document |
+| Win+S | CakeTools Search |
+| Win+R | CakeTools Run |
 | Win alone | Suppressed while helper is running (best effort) |
 | Ctrl+Shift+Esc, Win+Shift+S and other shortcuts | Stock Windows behavior |
 
-## v1.0.4 changes
+## Run manually
 
-- Restored standalone Win suppression from v1.0.2 without restoring its Task Manager hook or registry policy changes. Physical key-up is passed through if synthetic release injection fails.
-- Removed the remaining unused GDI+ backdrop implementation, which referenced a disabled windows-sys feature. Solid fallback draws directly without a full-size temporary bitmap.
-- Updated checkout action and build-stage diagnostics. The existing GNU toolchain is retained for compatibility.
-- Manual launch: double-click `cake-hotkeys.exe` with `rust-search.exe` alongside it. No Startup registration is needed.
+Extract the entire portable ZIP to one folder. Double-click **cake-hotkeys.exe** as the normal interactive user, not as administrator. Keep `rust-search.exe` in the same folder. There is no separate Disable-Stock script and no automatic Startup registration.
 
-## v1.0.3 changes
+On launch, the helper checks Windows Search (`WSearch`). If installed and not already disabled/stopped, it requests UAC approval for a short-lived Windows PowerShell command embedded in the EXE. It sets only WSearch to Disabled, stops it without forcing dependent services, and verifies both states. The helper and its UI children do not inherit elevated privileges from that command. If UAC is declined or the operation fails, a warning appears and hotkeys remain available. No ongoing service polling or PowerShell process is required. WSearch remains disabled after the helper closes and after reboot; it is not automatically restored on exit.
 
-- Removed the Task Manager plugin, hotkey, build dependencies and stock-disable script. No new IFEO, NoRun, WSearch or service changes.
-- Both cards request a DWM acrylic backdrop with a low (~20%) accent tint. Actual blur and transparency are Windows-controlled; the request may be ignored or look stronger on certain builds. If the accent API rejects the request, try the documented transient backdrop, then use a solid fallback. Use `--solid` for a direct launch, or set the environment variable `CAKETOOLS_SOLID=1` before starting the helper to disable glass. Foreground text stays opaque.
-- Removed layered-window fade/slide animation and GDI+ drawing. One temporary GDI buffer per paint, released immediately. No wallpaper capture, custom GPU device, persistent surface or animation timer. Static caret; one debounce timer only while typing. Generic glyphs replace shell-loaded file icons.
-- Search uses a single lazy worker, newest-query mailbox and bounded streaming traversal (80 file matches, 24 directory levels, 60,000 visits per scan; F5 continues until exhausted). No USN/MFT index, no 100,000-path cache. Prioritizes Start Menu shortcuts, Settings and user folders; all fixed drives are considered but coverage is intentionally incomplete. F3 opens stock Windows Search for broader coverage. No automatic elevation, no service dependency for the built-in catalog.
-- Run shows typed commands and known/history suggestions immediately; bounded disk/registry enumeration and local folder suggestions are asynchronous. History and undo are bounded. Explicit ShellExecute is still supported. Remote/removable folder autocomplete is not scanned; explicit commands can still open those locations.
-- Singleton helper and singleton card; Esc, losing focus and launching a result close the UI process. Repeated same shortcut toggles the visible card; the other switches mode. A rapid key press while the window is still starting may be ignored. Only the helper remains while idle; no CPU/GPU polling timer. Hotkey interception remains best effort with elevated/secure desktops and Windows policies.
+Windows Search indexing, Explorer indexed searches and Outlook search may be affected. Windows Search UI itself is not killed or redirected. F3 can still open stock Search but index-based results may be reduced. No IFEO, NoRun, Explorer, StartMenuExperienceHost, Task Manager, driver, power-plan or other service modifications are made. To preserve restoration accuracy, one machine-wide registry DWORD stores the original WSearch startup/delayed-start/running state only before the first change. No separate backup file is created. Already disabled/stopped WSearch is left untouched.
 
-## Upgrade from v1.0.2
+## Restore stock
 
-1. In the **old** binary directory, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-CakeTools.ps1 -Mode Disable`. Close any old custom Task Manager windows.
-2. **Only if you previously ran Disable-Stock.ps1**, use the old `Restore-Stock.ps1` in an Administrator PowerShell (the saved stock configuration is needed). This restores previous settings including the matching Task Manager redirect; sign out/in if necessary. v1.0.3 retains the legacy restoration scripts, but does not apply any new restrictions. Do not delete unknown IFEO or policy values. If the old backup is missing, inspect the old overrides manually before changing anything.
-3. Extract the new artifact into a separate permanent folder. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-CakeTools.ps1 -Mode Start` as the ordinary interactive user. To enable at login use `-Mode Enable`, to stop use `-Mode Stop`, to remove its Startup shortcut use `-Mode Disable`. Don't move the active folder.
+Wait until the launch/UAC operation has completed. Open Administrator PowerShell in the **same extracted folder** and run:
 
-## Controls
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Restore-Stock.ps1
+```
 
-Enter opens selected result, Ctrl+Enter reveals a Search file, Ctrl+Shift+Enter explicitly elevates a Search file, right-click opens its context menu. Run starts selected command without automatic elevation; Tab completes it. Esc closes, F2 switches Run/Search, F3 opens native Search, F5 continues a bounded Search scan. Clipboard Ctrl+C/V/X/A/Z, selection and Unicode/IME behavior are retained. Settings results use the built-in URI catalog, including graphics settings and refresh rate.
+The script stops this folder's CakeTools processes, restores the original WSearch startup and running states, verifies the result, and removes the saved state only on success. It does not reset unrelated Windows settings. If no v1.0.5 state exists it leaves WSearch unchanged. Launching `cake-hotkeys.exe` again will apply the optimization again.
+
+For an upgrade: close old CakeTools processes, remove any old CakeTools Startup shortcut if you enabled it, and if you used **v1.0.2 Disable-Stock.ps1**, run that version's original Restore-Stock script with its saved configuration first. v1.0.5 does not modify or guess legacy IFEO/NoRun values. Keep the original scripts until the old restrictions are restored.
+
+## Search, Run and memory
+
+- Both cards request DWM acrylic with about 20% tint. The compositor controls real blur/transparency. If unavailable the UI falls back to a solid background. Set `CAKETOOLS_SOLID=1` to disable glass.
+- Esc, losing focus and launching a result close the UI process. F2 switches modes; F3 opens stock Search; F5 continues a bounded scan. Enter opens the result, Ctrl+Enter reveals a Search file, Ctrl+Shift+Enter explicitly elevates a Search file, and right-click opens its context menu. Run supports Tab completion, command history and explicit commands.
+- Search retains no full-disk index or 100,000-path cache. One lazy worker, bounded scan (80 matches, 24 directory levels, 60,000 visits per scan), generic glyphs, no icon worker, GDI+ or animation timer. Only the hotkey helper remains when both cards are closed, with no idle launcher thread or polling. The service optimization allocates no dedicated GPU resources and adds no recurring task.
+- The helper keeps its existing bounded diagnostic log (`cake-hotkeys.log`); no keystrokes are logged. No artificial working-set trimming. Sub-1-MiB total RAM, VRAM or leak growth is not guaranteed and must be measured on Windows. A temporary paint buffer and DWM memory can exceed 1 MiB when a card is visible.
 
 ## Build
 
-GitHub Actions: select **Build CakeTools Windows x64**, Run workflow on the desired branch, and download `CakeTools-Windows-x64-v1.0.4` from Artifacts after success. The workflow compiles and runs unit tests on Windows; it does not test the real desktop or publish a release automatically. Local build requires Rust stable, the `x86_64-pc-windows-gnu` target and MSYS2 MINGW64 GCC/binutils. Run `./Build-CakeTools.ps1 -Output <new-directory>`.
+GitHub Actions: **Build CakeTools Windows x64**, download `CakeTools-Windows-x64-v1.0.5` after the workflow succeeds. It runs Cargo unit tests, checks PowerShell syntax (including the embedded command), and packages the two EXEs with only `Restore-Stock.ps1` as a portable script. Tests do not disable WSearch on the build runner. Local build requires Rust stable, x86_64-pc-windows-gnu and MSYS2 MINGW64 GCC/binutils: `./Build-CakeTools.ps1 -Output <new-directory>`. No Rust installation is required for portable use.
 
-## Memory and limitations
-
-`./Run-CakeTools.ps1 -Mode Status` shows Working Set and Private Memory. When both cards are closed, there should be no `rust-search.exe` process (except a short shutdown transition or modal launch dialog). The helper has a bounded posted-request flag, one latest pending action, and at most one transient launcher thread. No launcher thread is kept while idle. One child handle is retained for singleton launch coordination. While the card is open, DWM, DLLs, GDI surfaces, filesystem/registry lookups and undo history use memory. **No guarantee of <1 MiB total RAM or VRAM, or <1 MiB leak growth, without measured Windows results.** At 100% DPI, a 680×470 32-bit paint buffer alone is about 1.22 MiB before DWM. The buffer is temporary, not a leak. The UI uses no explicit dedicated GPU allocation. DWM can use shared/dedicated graphics memory.
-
-See AUDIT-v1.0.4.md for the latest static-review findings and manual verification; AUDIT-v1.0.3.md is historical. This source was not compiled or visually tested in the editing environment. Retain v1.0.2 for rollback until the new build is verified.
+See AUDIT-v1.0.5.md. The changes were statically inspected but not compiled or run on Windows in the editing environment. Keep the previous build until verified.
 
 ## Licensing
 
-Original WinRust: https://github.com/Lemxy/WinRust. Preserve `source-commit.txt`, licenses, contributors and notices. See NOTICE.md for historical provenance and third-party rights. No licensing or Windows compatibility certification is implied.
+Original WinRust: https://github.com/Lemxy/WinRust. Preserve source-commit.txt, licenses, contributors and notices. See NOTICE.md for historical provenance and third-party rights.

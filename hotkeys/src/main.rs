@@ -1,5 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod stock;
+
 use std::{
     fs::OpenOptions, io::Write, path::{Path, PathBuf},
     process::{Child, Command, Stdio}, ptr::null_mut,
@@ -175,6 +177,16 @@ fn run(root: PathBuf) -> Result<(), String> {
     let mutex_error = unsafe { GetLastError() };
     if mutex.is_null() { return Err(format!("CreateMutexW error {mutex_error}")); }
     if mutex_error == ERROR_ALREADY_EXISTS { unsafe { CloseHandle(mutex); } return Ok(()); }
+    // Only the transient service operation elevates; UI remains unelevated.
+    match stock::disable_search() {
+        Ok(()) => log(&root, "WSearch: disabled and stopped (or not installed)."),
+        Err(e) => {
+            log(&root, &format!("WSearch: {e}; hotkeys will continue."));
+            let title: Vec<u16> = "CakeTools - Windows Search\0".encode_utf16().collect();
+            let message: Vec<u16> = format!("{e}. Win+R and Win+S will still work.\0").encode_utf16().collect();
+            unsafe { MessageBoxW(null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING); }
+        }
+    }
     // Create the thread message queue before installing the low-level hook.
     let tid = unsafe { GetCurrentThreadId() };
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -186,7 +198,7 @@ fn run(root: PathBuf) -> Result<(), String> {
         unsafe { CloseHandle(mutex); }
         return Err(format!("SetWindowsHookExW error {err}"));
     }
-    log(&root, "RUNNING: Win+S/R; standalone Win suppressed; other shortcuts passed through. Use Stop script to restore stock hotkeys.");
+    log(&root, "RUNNING: Win+S/R; standalone Win suppressed; other shortcuts passed through. Exit helper to restore stock hotkeys; use Restore-Stock.ps1 to restore WSearch.");
     let mut child: Option<Child> = None;
     let mut worker: Option<JoinHandle<Option<Child>>> = None;
     let mut pending: Option<Action> = None;
@@ -229,7 +241,7 @@ fn run(root: PathBuf) -> Result<(), String> {
         UnhookWindowsHookEx(h);
         CloseHandle(mutex);
     }
-    log(&root, "STOPPED: stock hotkeys restored.");
+    log(&root, "STOPPED: stock hotkeys restored; WSearch remains disabled until restored.");
     if result < 0 { Err("GetMessageW failed".into()) } else { Ok(()) }
 }
 fn main() {

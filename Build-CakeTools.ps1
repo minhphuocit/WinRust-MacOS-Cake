@@ -43,7 +43,7 @@ try {
         $p=Join-Path $repo $n
         if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage -Recurse }
     }
-    foreach ($n in @('Run-CakeTools.ps1','Restore-Stock.ps1','Stock-State.ps1','README.md','AUDIT-v1.0.3.md','AUDIT-v1.0.4.md','VERSION')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $n) -Destination $stage }
+    foreach ($n in @('Restore-Stock.ps1','README.md','AUDIT-v1.0.5.md','VERSION')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $n) -Destination $stage }
     Set-Content -LiteralPath (Join-Path $stage 'source-commit.txt') -Value $head -Encoding ASCII
     Get-ChildItem -LiteralPath $stage -Filter '*.exe' | Get-FileHash -Algorithm SHA256 | Select-Object @{n='File';e={Split-Path $_.Path -Leaf}},Hash | Export-Csv -LiteralPath (Join-Path $stage 'SHA256.csv') -NoTypeInformation
     New-Item -ItemType Directory -Path (Split-Path -Parent $Output) -Force | Out-Null

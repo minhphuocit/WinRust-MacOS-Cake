@@ -40,14 +40,22 @@ jobs:
             [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
             if ($errors.Count) { throw ($errors | Out-String) }
           }
+          $rust = Get-Content -LiteralPath hotkeys/src/stock.rs -Raw
+          $embedded = [regex]::Match($rust, '(?s)const SCRIPT: &str = r#"(.*?)"#;')
+          if (-not $embedded.Success) { throw 'Missing embedded WSearch command' }
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseInput($embedded.Groups[1].Value, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
       - name: Test and build portable binaries
         shell: pwsh
         run: |
           ./Build-CakeTools.ps1 -Output "$env:RUNNER_TEMP\CakeTools-Bin"
           $actual = @(Get-ChildItem "$env:RUNNER_TEMP\CakeTools-Bin" -Filter '*.exe' | Select-Object -ExpandProperty Name | Sort-Object)
           if (Compare-Object $actual @('cake-hotkeys.exe','rust-search.exe')) { throw 'Unexpected executable set' }
+          $scripts = @(Get-ChildItem "$env:RUNNER_TEMP\CakeTools-Bin" -Filter '*.ps1' | Select-Object -ExpandProperty Name)
+          if ($scripts.Count -ne 1 -or $scripts[0] -ne 'Restore-Stock.ps1') { throw 'Unexpected portable script set' }
       - uses: actions/upload-artifact@v4
         with:
-          name: CakeTools-Windows-x64-v1.0.4
+          name: CakeTools-Windows-x64-v1.0.5
           path: ${{ runner.temp }}/CakeTools-Bin/
           if-no-files-found: error
