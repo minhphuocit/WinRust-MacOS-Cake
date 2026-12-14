@@ -1,7 +1,7 @@
 //! Shared single-line UTF-16 input for Search and Run.
 use std::ops::Range;
 const LIMIT: usize = 4096;
-const HISTORY: usize = 48;
+const HISTORY: usize = 16;
 fn high(c: u16) -> bool { (0xd800..=0xdbff).contains(&c) }
 fn low(c: u16) -> bool { (0xdc00..=0xdfff).contains(&c) }
 fn prev(t: &[u16], p: usize) -> usize {

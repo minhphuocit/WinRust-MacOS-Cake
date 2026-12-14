@@ -2,8 +2,6 @@
 use std::{path::PathBuf, sync::atomic::{AtomicU8, Ordering::Relaxed}};
 pub mod config;
 pub mod style;
-pub mod settings;
-pub mod caption;
 pub mod blur;
 
 /// The UI languages. English by default; the choice lives in %LOCALAPPDATA%\WinRustRebuild\lang.txt.

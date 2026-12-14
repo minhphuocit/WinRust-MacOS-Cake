@@ -10,3 +10,5 @@
 - v1.2.0 replaces the wallpaper backdrop with a DWM accent request and alpha-aware custom-pane buffers, adds selectable per-user install location and an integrated Task Manager hotkey in ReShell and a default WinRustOS install directory. Stock Windows shell and taskmgr remain installed.
 
 - CakeTools v1.0.1–v1.0.2: standalone Search/Run, Task Manager and hotkey helper only. ReShell, Setup and Topbar references above are historical, not included in the current distribution. Settings catalog uses documented Microsoft URI identifiers; original notices remain intact.
+
+- CakeTools v1.0.3 removes the custom Task Manager, unused caption/settings modules and NTFS metadata index. It retains upstream notices and uses a bounded native Search/Run implementation with DWM backdrop. No third-party rights are transferred.

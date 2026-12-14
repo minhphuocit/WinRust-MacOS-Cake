@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["common", "plugins/rtaskmgr-win32", "plugins/rust-search"]
+members = ["common", "plugins/rust-search"]
 exclude = ["hotkeys"]
 
 [profile.release]

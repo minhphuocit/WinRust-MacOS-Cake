@@ -48,15 +48,20 @@ fn history_file() -> Option<PathBuf> {
 }
 
 pub fn history() -> Vec<String> {
-    history_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()
+    use std::io::Read;
+    let mut text=String::new();
+    if let Some(f)=history_file().and_then(|p|std::fs::File::open(p).ok()) { let _=f.take(64*1024).read_to_string(&mut text); }
+    text.lines().filter(|l| !l.trim().is_empty() && l.len()<=8192).take(HISTORY_MAX).map(String::from).collect()
 }
 
 /// `line` moved to the top of `list` (no duplicates, any case), at most HISTORY_MAX kept.
 pub fn remember_in(list: &mut Vec<String>, line: &str) {
     let line = line.trim();
+    if line.is_empty() || line.len()>8192 {return;}
     list.retain(|l| !l.eq_ignore_ascii_case(line));
     list.insert(0, line.to_string());
     list.truncate(HISTORY_MAX);
+    while list.iter().map(|s|s.len()+1).sum::<usize>()>64*1024 {list.pop();}
 }
 
 pub fn remember(line: &str) {
@@ -137,18 +142,21 @@ pub fn describe(line: &str) -> Option<usize> {
 
 /// Program names Run can start by name: the .exe files on PATH and the App Paths entries (chrome, winword...).
 /// Sorted, no duplicates, without ".exe".
+fn local_path(p:&std::path::Path)->bool {
+    // Do not synchronously enumerate remote/removable drives from the UI.
+    use std::path::{Component,Prefix};
+    let Some(Component::Prefix(prefix))=p.components().next() else{return false;};
+    let Prefix::Disk(d)=prefix.kind() else{return false;};
+    let root=[d as u16, b':' as u16, b'\\' as u16, 0];
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())==3 }
+}
 pub fn programs() -> Vec<String> {
-    let mut v: Vec<String> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .chain(app_paths())
-        .filter_map(|n| n.to_lowercase().ends_with(".exe").then(|| n[..n.len() - 4].to_string()))
-        .collect();
+    let mut dirs=Vec::new();
+    if let Some(root)=std::env::var_os("SystemRoot") {dirs.push(PathBuf::from(root).join("System32"));}
+    if let Some(path)=std::env::var_os("PATH"){dirs.extend(std::env::split_paths(&path).take(64));}
+    let mut v:Vec<String>=app_paths().into_iter().chain(dirs.iter().filter(|d|local_path(d)).filter_map(|d|std::fs::read_dir(d).ok()).flatten().take(4096).flatten().map(|e|e.file_name().to_string_lossy().into_owned())).filter_map(|n|n.to_ascii_lowercase().ends_with(".exe").then(||n[..n.len()-4].to_string())).take(2048).collect();
+    // Guaranteed standard Run commands should not depend on traversal order.
+    if let Some(root)=std::env::var_os("SystemRoot"){if PathBuf::from(root).join("System32\\cmd.exe").is_file(){v.push("cmd".into());}}
     v.sort_by_key(|s| s.to_lowercase());
     v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     v
@@ -163,7 +171,7 @@ fn app_paths() -> Vec<String> {
         if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut k) } != 0 {
             continue;
         }
-        for i in 0.. {
+        for i in 0..512 {
             let (mut buf, mut n) = ([0u16; 260], 260u32);
             if unsafe { RegEnumKeyExW(k, i, buf.as_mut_ptr(), &mut n, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) } != 0 {
                 break;
@@ -188,7 +196,9 @@ pub enum Src {
 /// Rows for the typed text, best first: the text itself (Enter runs the selected row); history lines, known commands
 /// and programs that start with it; history lines and known commands whose text or description contains it; the
 /// entries of a typed folder (`C:\Us` → `C:\Users\`). Empty text: the recent history, topped up with common commands.
-pub fn suggest(text: &str, history: &[String], programs: &[String]) -> Vec<(String, Src)> {
+pub fn suggest(text:&str,history:&[String],programs:&[String])->Vec<(String,Src)> {suggest_impl(text,history,programs,true)}
+pub fn suggest_quick(text:&str,history:&[String])->Vec<(String,Src)> {suggest_impl(text,history,&[],false)}
+fn suggest_impl(text: &str, history: &[String], programs: &[String], folder:bool) -> Vec<(String, Src)> {
     let t = text.trim();
     let add = |s: &str, src: Src, out: &mut Vec<(String, Src)>| {
         if out.len() < 30 && !out.iter().any(|o| o.0.eq_ignore_ascii_case(s)) {
@@ -227,23 +237,26 @@ pub fn suggest(text: &str, history: &[String], programs: &[String]) -> Vec<(Stri
             add(k.0, Src::Known(i), &mut out);
         }
     }
-    if let Some((dir, prefix)) = t.trim_start_matches('"').rsplit_once('\\') {
+    if folder { if let Some((dir, prefix)) = t.trim_start_matches('"').rsplit_once('\\') {
         let real = expand(&format!("{dir}\\"));
-        if let Ok(rd) = std::fs::read_dir(&real) {
+        if let Some(rd) = local_path(std::path::Path::new(&real)).then(||std::fs::read_dir(&real).ok()).flatten() {
             let pl = prefix.to_lowercase();
             let mut v: Vec<(bool, String)> = rd
+                .take(512)
                 .flatten()
                 .filter_map(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
                     let d = e.file_type().is_ok_and(|t| t.is_dir());
                     n.to_lowercase().starts_with(&pl).then(|| (!d, format!("{dir}\\{n}{}", if d { "\\" } else { "" })))
                 })
+                .take(64)
                 .collect();
             v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))); // folders first
             for (_, s) in v {
                 add(&s, Src::Folder, &mut out);
             }
         }
+    }
     }
     out
 }
@@ -266,6 +279,10 @@ mod tests {
         assert_eq!(split_cmd(r"C:\Program Files", |p| p == r"C:\Program Files"), (r"C:\Program Files".into(), "".into()));
     }
 
+    #[test]
+    fn quick_suggestions_preserve_typed_command(){
+        assert_eq!(suggest_quick("notepad myfile.txt",&[])[0],("notepad myfile.txt".into(),Src::Typed));
+    }
     #[test]
     fn programs_come_from_path_without_exe() {
         let p = programs();
@@ -311,7 +328,7 @@ mod tests {
         assert_eq!(super::suggest("chr", &[], &["chrome".into(), "charmap".into()]), [("chr".into(), Src::Typed), ("chrome".into(), Src::Program)]);
         assert_eq!(describe(" REGEDIT "), Some(2));
         assert!(KNOWN.iter().all(|k| k.0 == k.0.to_lowercase()), "prefix matching compares against lowercase");
-        let base = std::env::temp_dir().join("rs-run-test-5e2a");
+        let base = std::env::temp_dir().join(format!("rs-run-test-{}",std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("Beta")).unwrap();
         std::fs::write(base.join("bravo.txt"), "").unwrap();

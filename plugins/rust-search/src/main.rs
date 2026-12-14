@@ -1,50 +1,37 @@
 // Standalone search card; bounded local index, no service.
 // Type to search, Up/Down (or mouse) to pick, Enter to open, Ctrl+Enter to show in Explorer, Esc to close.
-// Optional --hotkey only; no startup registration.
+// Only exists while the Run/Search card is open; no resident window or animation.
 //
-// Everything is drawn by hand into one back buffer (GDI+ for the anti-aliased shapes, GDI for ClearType
-// text), so the window can animate: fade + slide on show, a selection highlight that glides between
-// rows, and a height that eases as results come and go.
+// Native GDI drawing with a DWM backdrop; no wallpaper capture or GPU device.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 mod run;
 mod edit;
 mod clipboard;
 mod local_index;
-mod mft_index;
 mod settings_catalog;
 use std::{
     cell::RefCell,
-    collections::HashMap,
-    fs,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
-    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
         Dwm::DwmSetWindowAttribute,
         Gdi::*,
-        GdiPlus::{
-            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath,
-            GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, SmoothingModeAntiAlias,
-        },
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         Input::KeyboardAndMouse::*,
-        Shell::{
-            SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
-            ShellExecuteW,
-        },
+        Shell::ShellExecuteW,
         WindowsAndMessaging::*,
     },
 };
 
 type Rgb = (u8, u8, u8);
 // Colours of the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
-use winrust_common::style::{pal, style, ui_face};
+use winrust_common::{blur, style::{pal, style, ui_face}};
 fn cr(c: u32) -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
 }
@@ -65,13 +52,13 @@ fn c_accent() -> Rgb {
     cr(pal().accent)
 }
 fn c_text() -> Rgb {
-    cr(pal().text)
+    if blur::live() { (250,250,250) } else { cr(pal().text) }
 }
 fn c_dim() -> Rgb {
-    cr(pal().dim)
+    if blur::live() { (225,225,230) } else { cr(pal().dim) }
 }
 fn c_faint() -> Rgb {
-    cr(mixc(pal().dim, pal().bg, 0.4))
+    if blur::live() { (225,225,230) } else { cr(mixc(pal().dim, pal().bg, 0.4)) }
 }
 fn c_menu_bg() -> Rgb {
     cr(mixc(pal().bg, pal().line, 0.5))
@@ -90,8 +77,6 @@ const MAX_ROWS: usize = 7;
 const RADIUS: i32 = 14;
 
 const T_DEBOUNCE: usize = 1;
-const T_ANIM: usize = 2;
-const T_CARET: usize = 3;
 
 const F_INPUT: usize = 0;
 const F_NAME: usize = 1;
@@ -108,25 +93,21 @@ struct St {
     results: Vec<String>,
     top: usize, // first visible result
     sel: usize,
-    sel_f: f32, // animated selection row, relative to `top`
+    sel_f: f32, // selection row, relative to `top`
     height: f32,
     th: f32, // target height
-    alpha: f32,
-    ta: f32, // target alpha
-    slide: f32,
+    ta: f32, // 1 = active, 0 = closing
     x: i32,
     y: i32,
-    last: Option<Instant>,
     caret: bool,
     mouse: (i32, i32),
-    icons: HashMap<String, isize>,
     rename: Option<String>, // full path being renamed in the input box
     saved: Vec<u16>,        // the search text to restore when the rename ends
     busy: bool,             // a dialog is up: losing focus must not close the card
     menu: Option<MenuSt>,
     run: bool,              // Run mode (Win+R through the topbar): rows are commands, Enter starts the selected one
     run_src: Vec<run::Src>, // where each row of `results` comes from, in Run mode
-    programs: Vec<String>,  // what Run can start by name (PATH, App Paths): read when Run mode opens
+    run_history: Vec<String>,
 }
 thread_local!(static ST: RefCell<St> = RefCell::new(St::default()));
 
@@ -141,13 +122,6 @@ fn wide(s: &str) -> Vec<u16> {
 fn rgb(c: Rgb) -> u32 {
     c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16
 }
-fn argb(c: Rgb) -> u32 {
-    0xff00_0000 | (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32
-}
-
-/// Asks every drive's service, in drive order; a drive whose service is down or busy is skipped.
-
-
 fn is_app(path: &str) -> bool {
     let l = path.to_lowercase();
     l.ends_with(".lnk") && l.contains("\\start menu\\programs\\")
@@ -198,150 +172,162 @@ fn target_height(s: &St) -> f32 {
     }
 }
 
+// Apply geometry only on a real size/selection change. No fade/slide timer or
+// blinking-caret redraws: an idle open card does not repaint itself.
 unsafe fn start_anim(h: HWND) {
-    SetTimer(h, T_ANIM, 15, None);
+    let (x,y,w,hgt,changed,region,scale,active)=st(|s|{
+        let changed=s.height!=s.th;
+        s.height=s.th; s.sel_f=s.sel.saturating_sub(s.top) as f32;
+        (s.x,s.y,(W as f32*s.scale).round() as i32,s.height.round() as i32,changed,s.round_with_region,s.scale,s.ta>0.0)
+    });
+    if !active {return;}
+    if changed {
+        SetWindowPos(h,null_mut(),x,y,w,hgt,SWP_NOACTIVATE|SWP_NOZORDER);
+        if region {set_region(h,w,hgt,scale);}
+    }
+    InvalidateRect(h,null(),0);
 }
-
+unsafe fn set_region(h:HWND,w:i32,hgt:i32,scale:f32){
+    let r=(RADIUS as f32*scale).round() as i32*2;
+    let region=CreateRoundRectRgn(0,0,w+1,hgt+1,r,r);
+    // Ownership transfers only when SetWindowRgn succeeds.
+    if !region.is_null() && SetWindowRgn(h,region,1)==0 {DeleteObject(region);}
+}
 unsafe fn show(h: HWND, run: bool) {
     QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     KillTimer(h, T_DEBOUNCE);
-    if run {
-        let p = run::programs(); // a few thousand names, ~10 ms: fresh on every open, so new installs show up
-        st(|s| s.programs = p);
-    }
-    let (x, y) = {
-        let mut pt: POINT = zeroed();
-        GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi: MONITORINFO = zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(mon, &mut mi);
-        let w = st(|s| (W as f32 * s.scale) as i32);
-        (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5)
+    reset_scan();
+    let history=if run {run::history()}else{vec![]};
+    let (x,y,scale)={
+        let mut pt:POINT=zeroed(); GetCursorPos(&mut pt);
+        let mon=MonitorFromPoint(pt,MONITOR_DEFAULTTOPRIMARY);
+        let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon,&mut mi)==0 {mi.rcWork=RECT{left:0,top:0,right:GetSystemMetrics(SM_CXSCREEN),bottom:GetSystemMetrics(SM_CYSCREEN)};}
+        let width=(mi.rcWork.right-mi.rcWork.left).max(1);
+        let height=(mi.rcWork.bottom-mi.rcWork.top).max(1);
+        let dc=GetDC(null_mut());
+        let dpi=if dc.is_null(){96}else{let dpi=GetDeviceCaps(dc,LOGPIXELSX as i32);ReleaseDC(null_mut(),dc);dpi.max(96)};
+        let max_h=INPUT_H+PAD+MAX_ROWS as i32*ROW_H+FOOT_H;
+        let scale=(dpi as f32/96.0).min(width as f32/(W+24) as f32).min(height as f32/(max_h+24) as f32).clamp(0.25,3.0);
+        let w=(W as f32*scale).round() as i32;
+        let max_px=(max_h as f32*scale).round() as i32;
+        (mi.rcWork.left+(width-w)/2, mi.rcWork.top+(height/5).min((height-max_px).max(0)), scale)
     };
-    st(|s| {
-        s.edit.reset(&[]);
-        s.run = run;
-        // Run mode opens on the recent history; search starts empty
-        (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (vec![], vec![]) };
-        (s.rename, s.menu) = (None, None);
-        (s.top, s.sel, s.sel_f, s.caret) = (0, 0, 0.0, true);
-        s.th = target_height(s);
-        (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.last) = (s.th, 0.0, 1.0, 16.0 * s.scale, x, y, None);
+    let refont=st(|s|{
+        let changed=(s.scale-scale).abs()>0.001;
+        s.scale=scale;s.run_history=history;
+        s.edit.reset(&[]);s.run=run;
+        (s.results,s.run_src)=if run {run::suggest_quick("",&s.run_history).into_iter().unzip()}else{(vec![],vec![])};
+        (s.rename,s.menu)=(None,None);
+        (s.top,s.sel,s.sel_f,s.caret)=(0,0,0.0,true);
+        s.th=target_height(s);s.height=s.th;s.ta=1.0;s.x=x;s.y=y;changed
     });
-    let (w, hgt, slide) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32));
-    SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
-    SetWindowPos(h, HWND_TOPMOST, x, y + slide, w, hgt, SWP_SHOWWINDOW);
+    if refont {apply_style(h);}
+    let (w,hgt,region)=st(|s|((W as f32*s.scale).round() as i32,s.height.round() as i32,s.round_with_region));
+    if region {set_region(h,w,hgt,scale);}
+    SetWindowPos(h,HWND_TOPMOST,x,y,w,hgt,SWP_SHOWWINDOW);
     SetForegroundWindow(h);
-    SetTimer(h, T_CARET, 530, None);
-    start_anim(h);
+    InvalidateRect(h,null(),0);
 }
-
-static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 unsafe fn hide(h: HWND) {
-    QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    KillTimer(h, T_DEBOUNCE);
-    st(|s| s.ta = 0.0);
-    start_anim(h);
-}
-
-fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool) {
-    *v += (target - *v) * k;
-    if (*v - target).abs() < eps {
-        *v = target;
-    } else {
-        *moving = true;
-    }
-}
-
-unsafe fn step(h: HWND) {
-    let (alpha, x, y, w, hgt, moving, gone, region) = st(|s| {
-        let now = Instant::now();
-        let dt = s.last.map_or(0.016, |l| (now - l).as_secs_f32()).min(0.05);
-        s.last = Some(now);
-        let (k, ks) = (1.0 - (-dt * 20.0).exp(), 1.0 - (-dt * 32.0).exp());
-        let mut moving = false;
-        let want_row = (s.sel - s.top) as f32;
-        ease(&mut s.alpha, s.ta, k, 0.004, &mut moving);
-        ease(&mut s.height, s.th, k, 0.6, &mut moving);
-        ease(&mut s.slide, 0.0, k, 0.6, &mut moving);
-        ease(&mut s.sel_f, want_row, ks, 0.01, &mut moving);
-        let gone = s.ta == 0.0 && s.alpha == 0.0;
-        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
-    });
-    SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
-    // no z-order change: show() put the card on top, and raising it every frame covered the IME candidate list (#138)
-    SetWindowPos(h, null_mut(), x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER);
-    if region {
-        let r = (RADIUS as f32 * st(|s| s.scale)) as i32 * 2;
-        SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, hgt + 1, r, r), 1);
-    }
-    InvalidateRect(h, null(), 0);
-    if gone {
-        ShowWindow(h, SW_HIDE);
-        KillTimer(h, T_ANIM);
-        KillTimer(h, T_CARET);
-        if !RESIDENT.load(std::sync::atomic::Ordering::Relaxed) { DestroyWindow(h); }
-    } else if !moving {
-        KillTimer(h, T_ANIM);
-    }
+    if !st(|s|{let active=s.ta>0.0;s.ta=0.0;active}) {return;}
+    QUERY_SEQ.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+    KillTimer(h,T_DEBOUNCE);
+    ShowWindow(h,SW_HIDE);
+    // Deferred destruction allows ShellExecute/error dialogs to finish first.
+    PostMessageW(h,WM_CLOSE,0,0);
 }
 
 // The bounded local query runs on a worker thread: scanning must not freeze the card
 // (Windows killed the launcher once for exactly that). Only the newest query's answer is applied.
 const WM_RESULTS: u32 = WM_APP + 8;
 static QUERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ANSWER: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
+type Answer=(u64,Vec<String>,Option<Vec<run::Src>>);
+static ANSWER: std::sync::Mutex<Option<Answer>> = std::sync::Mutex::new(None);
 
+// One worker and a latest-only mailbox, so slow disks cannot create a thread
+// per keystroke. It is created lazily and dies with this short-lived process.
+enum Work { Search(Vec<String>), Run(Vec<String>), Reset }
+struct Job { hwnd:isize, seq:u64, query:String, work:Work }
+static JOB:std::sync::Mutex<Option<Job>>=std::sync::Mutex::new(None);
+static WAKE:std::sync::Condvar=std::sync::Condvar::new();
+static WORKER:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+fn search_worker(){
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut scan:Option<local_index::Scan>=None;
+    let mut programs:Option<Vec<String>>=None;
+    loop {
+        let job={let mut slot=JOB.lock().unwrap();while slot.is_none(){slot=WAKE.wait(slot).unwrap();}slot.take().unwrap()};
+        let Job{hwnd,seq,query:q,work}=job;
+        if QUERY_SEQ.load(SeqCst)!=seq {continue;}
+        let settings=match work {
+            Work::Reset=>{scan=None;programs=None;continue;}
+            Work::Run(history)=>{
+                scan=None;
+                let names=programs.get_or_insert_with(run::programs);
+                if QUERY_SEQ.load(SeqCst)!=seq {continue;}
+                let (res,src)=run::suggest(&q,&history,names).into_iter().unzip();
+                publish_results(hwnd,seq,res,Some(src));continue;
+            }
+            Work::Search(settings)=>{programs=None;settings}
+        };
+        if scan.as_ref().is_none_or(|s|!s.matches(&q)){scan=Some(local_index::Scan::new(&q,true));}
+        let apps=local_index::ranked(&q,settings.into_iter().chain(local_index::quick_apps(&q,seq)));
+        if QUERY_SEQ.load(SeqCst)!=seq {continue;}
+        let mut previous=Some(apps.clone());
+        publish_results(hwnd,seq,apps.clone(),None);
+        for _ in 0..6 {
+            if QUERY_SEQ.load(SeqCst)!=seq {break;}
+            let (res,more)=scan.as_mut().unwrap().advance(seq,180);
+            let res=local_index::ranked(&q,apps.iter().cloned().chain(res));
+            if QUERY_SEQ.load(SeqCst)!=seq {break;}
+            if previous.as_ref()!=Some(&res){previous=Some(res.clone());publish_results(hwnd,seq,res,None);}
+            if !more {break;}
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        // F5 continues this bounded scan; changing the query drops the old stack.
+    }
+}
+fn reset_scan(){
+    use std::sync::atomic::Ordering::SeqCst;
+    if WORKER.load(SeqCst){*JOB.lock().unwrap()=Some(Job{hwnd:0,seq:QUERY_SEQ.load(SeqCst),query:String::new(),work:Work::Reset});WAKE.notify_one();}
+    *ANSWER.lock().unwrap()=None;
+}
 unsafe fn refresh(h: HWND) {
     use std::sync::atomic::Ordering::SeqCst;
-    let q = st(|s| String::from_utf16_lossy(&s.edit.text));
-    let seq = QUERY_SEQ.fetch_add(1, SeqCst) + 1;
-    if q.trim().is_empty() {
-        return apply_results(h, vec![]);
+    if !st(|s|s.ta>0.0){return;}
+    let (q,is_run,history)=st(|s|(String::from_utf16_lossy(&s.edit.text),s.run,s.run_history.clone()));
+    let seq=QUERY_SEQ.fetch_add(1,SeqCst)+1;
+    if q.trim().is_empty(){reset_scan();return;}
+    let work=if is_run {Work::Run(history)}else{
+        let settings=settings_catalog::matches(&q);
+        if !settings.is_empty(){apply_results(h,settings.clone());}
+        Work::Search(settings)
+    };
+    if !WORKER.load(SeqCst){
+        match std::thread::Builder::new().name("search".into()).stack_size(512*1024).spawn(search_worker){
+            Ok(_)=>WORKER.store(true,SeqCst),
+            Err(_)=>{ask_box(h,"Could not start search worker.",MB_OK|MB_ICONERROR);return;}
+        }
     }
-    let settings = settings_catalog::matches(&q);
-    if !settings.is_empty() { apply_results(h, settings.clone()); }
-    let hw = h as isize;
-    std::thread::spawn(move || {
-        // Continue a few bounded slices; cancel immediately on another query/close.
-        // Only post a new result set when it changed, avoiding selection resets.
-        // Publish Start Menu apps before traversing user files or NTFS metadata.
-        let apps = local_index::ranked(&q, settings.into_iter().chain(local_index::quick_apps(&q, seq)));
-        if QUERY_SEQ.load(SeqCst) != seq { return; }
-        let mut previous: Option<Vec<String>> = None;
-        if !apps.is_empty() {
-            previous = Some(apps.clone());
-            publish_results(hw, seq, apps.clone());
-        }
-        for _ in 0..6 {
-            if QUERY_SEQ.load(SeqCst) != seq { break; }
-            let (res, more) = local_index::query(&q, seq);
-            let res = local_index::ranked(&q, apps.iter().cloned().chain(res));
-            if QUERY_SEQ.load(SeqCst) != seq { break; }
-            if previous.as_ref() != Some(&res) {
-                previous = Some(res.clone());
-                publish_results(hw, seq, res);
-            }
-            if !more { break; }
-            std::thread::sleep(std::time::Duration::from_millis(60));
-        }
-    });
+    *JOB.lock().unwrap()=Some(Job{hwnd:h as isize,seq,query:q,work});WAKE.notify_one();
 }
 
 // Serialize publication and reject stale answers while holding the result lock.
-fn publish_results(hw: isize, seq: u64, results: Vec<String>) {
+fn publish_results(hw: isize, seq: u64, results: Vec<String>,src:Option<Vec<run::Src>>) {
     let mut answer = ANSWER.lock().unwrap();
     if QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
-    *answer = Some((seq, results));
+    *answer = Some((seq, results,src));
     drop(answer);
     unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0); }
 }
 
-unsafe fn apply_results(h: HWND, res: Vec<String>) {
+unsafe fn apply_results(h: HWND,res:Vec<String>){apply_rows(h,res,None);}
+unsafe fn apply_rows(h: HWND, res: Vec<String>,src:Option<Vec<run::Src>>) {
     st(|s| {
         let selected = s.results.get(s.sel).cloned();
         s.results = res;
+        if let Some(src)=src{s.run_src=src;}else{s.run_src.clear();}
         s.menu = None;
         let next = selected.as_ref().and_then(|p| s.results.iter().position(|r| r == p)).unwrap_or(0);
         s.sel = next; s.top = s.top.min(next).min(s.results.len().saturating_sub(1));
@@ -386,6 +372,7 @@ unsafe fn run_selected(h: HWND, _admin: bool) {
     use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
     let Some(line) = st(|s| s.results.get(s.sel).cloned()) else { return };
     let (file, args) = run::split_cmd(&run::expand(&line), |p| std::path::Path::new(p).exists());
+    if file.is_empty(){return;}
     hide(h);
     let (verb, file_w, args_w, dir_w) = (wide("open"), wide(&file), wide(&args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
     let mut ei: SHELLEXECUTEINFOW = zeroed();
@@ -396,9 +383,14 @@ unsafe fn run_selected(h: HWND, _admin: bool) {
     ei.lpParameters = if args.is_empty() { null() } else { args_w.as_ptr() };
     ei.lpDirectory = dir_w.as_ptr();
     ei.nShow = SW_SHOWNORMAL;
-    if ShellExecuteExW(&mut ei) != 0 {
+    use windows_sys::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_APARTMENTTHREADED};
+    let hr=CoInitializeEx(null(),COINIT_APARTMENTTHREADED as u32);
+    let ok=ShellExecuteExW(&mut ei)!=0;
+    let error=GetLastError();
+    if hr>=0{CoUninitialize();}
+    if ok {
         run::remember(&line);
-    } else if GetLastError() != ERROR_CANCELLED {
+    } else if error != ERROR_CANCELLED {
         note(&winrust_common::tf!("Не удалось найти «{}». Проверьте имя и попробуйте ещё раз.", "Windows cannot find '{}'. Make sure you typed the name correctly, and then try again.", ja: "Windows が '{}' を見つけられません。名前が正しいか確認して、もう一度お試しください。", pt: "O Windows não encontrou '{}'. Verifique se digitou o nome corretamente e tente novamente.", zh: "Windows 找不到“{}”。请检查名称拼写是否正确，然后重试。", file), MB_ICONERROR);
     }
 }
@@ -459,12 +451,14 @@ unsafe fn text_changed(h: HWND) {
     if st(|s| s.rename.is_some()) {
         // editing a file name: the results must stay put
     } else if st(|s| s.run) {
-        // Run mode: history and folder entries are local and quick, no service to ask
-        let (res, src): (Vec<_>, Vec<_>) = st(|s| run::suggest(&String::from_utf16_lossy(&s.edit.text), &run::history(), &s.programs)).into_iter().unzip();
-        apply_results(h, res);
-        st(|s| s.run_src = src);
+        // Known commands and typed text update immediately. Disk/registry enumeration
+        // and folder completion run on the same bounded worker as Search.
+        let (res,src)=st(|s|run::suggest_quick(&String::from_utf16_lossy(&s.edit.text),&s.run_history)).into_iter().unzip();
+        apply_rows(h,res,Some(src));
+        if st(|s|s.edit.text.is_empty()){KillTimer(h,T_DEBOUNCE);reset_scan();}else{SetTimer(h,T_DEBOUNCE,70,None);}
     } else if st(|s| s.edit.text.is_empty()) {
         KillTimer(h, T_DEBOUNCE);
+        reset_scan();
         st(|s| {
             s.results.clear();
             (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
@@ -482,7 +476,7 @@ unsafe fn text_changed(h: HWND) {
 unsafe fn apply_style(main: HWND) {
     let scale = st(|s| s.scale);
     let font = |px: i32, weight: i32, face: &str| {
-        CreateFontW(-((px as f32 * scale).round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, wide(face).as_ptr()) as isize
+        CreateFontW(-((px as f32 * scale).round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, ANTIALIASED_QUALITY as _, 0, wide(face).as_ptr()) as isize
     };
     let face = ui_face();
     let fonts = [font(22, 400, face), font(16, 600, face), font(13, 400, face), font(20, 400, winrust_common::style::icon_face()), font(12, 400, face)];
@@ -498,23 +492,29 @@ unsafe fn apply_style(main: HWND) {
     DwmSetWindowAttribute(main, 20, &dark as *const _ as _, 4);
     DwmSetWindowAttribute(main, 34, &border as *const _ as _, 4);
     st(|s| s.round_with_region = hr != 0 && !square);
-    if square {
+    if square || hr==0 {
         SetWindowRgn(main, null_mut(), 1);
     }
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if m == winrust_common::style::msg() {
+    if m != 0 && m == winrust_common::style::msg() {
         winrust_common::style::reload();
         apply_style(h);
+        blur::enable(h);
         InvalidateRect(h, null(), 0);
         return 0;
     }
     match m {
-        WM_HOTKEY => {
-            // id 1: our Alt+Space; 2: the topbar asks for Run mode (Win+R). The same key again closes, the other switches.
-            let run = wp == 2;
-            if IsWindowVisible(h) != 0 && st(|s| s.ta > 0.0 && s.run == run) { hide(h) } else { show(h, run) }
+        WM_SWITCH_MODE => {
+            let run=wp==1;
+            if st(|s|s.ta>0.0 && !s.busy) {
+                if st(|s|s.run==run) {hide(h);} else {show(h,run);}
+            }
+            0
+        }
+        WM_DWMCOMPOSITIONCHANGED | WM_SETTINGCHANGE => {
+            if st(|s|s.ta>0.0){blur::enable(h);InvalidateRect(h,null(),0);}
             0
         }
         WM_ACTIVATE => {
@@ -529,21 +529,18 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     KillTimer(h, T_DEBOUNCE);
                     refresh(h);
                 }
-                T_ANIM => step(h),
-                T_CARET => {
-                    st(|s| s.caret = !s.caret);
-                    InvalidateRect(h, null(), 0);
-                }
                 _ => {}
             }
             0
         }
         WM_CHAR => {
+            if !st(|s|s.ta>0.0){return 0;}
             on_char(h, wp as u16);
             0
         }
 
         WM_KEYDOWN => {
+            if !st(|s|s.ta>0.0){return 0;}
 
             if st(|s| s.menu.is_some()) {
                 match wp as u16 {
@@ -661,9 +658,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RESULTS => {
             let a = ANSWER.lock().unwrap().take();
             // drop answers to queries the user has typed past, or that arrive after the card closed
-            if let Some((seq, res)) = a {
-                if seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst) && st(|s| s.ta > 0.0 && s.rename.is_none()) {
-                    apply_results(h, res);
+            if let Some((seq, res,src)) = a {
+                if seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst) && st(|s| s.ta > 0.0 && s.run==src.is_some() && s.rename.is_none()) {
+                    apply_rows(h,res,src);
                 }
             }
             0
@@ -672,18 +669,6 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             place_ime(h);
             DefWindowProcW(h, m, wp, lp)
         }
-        WM_ICONS => {
-            let done = std::mem::take(&mut *ICONS_DONE.lock().unwrap());
-            st(|s| {
-                for (p, i) in done {
-                    if let Some(old) = s.icons.insert(p, i).filter(|o| *o != 0 && *o != i) {
-                        DestroyIcon(old as _);
-                    }
-                }
-            });
-            InvalidateRect(h, null(), 0);
-            0
-        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             paint(h);
@@ -691,6 +676,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_DESTROY => {
             QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            KillTimer(h,T_DEBOUNCE);
+            for f in st(|s|std::mem::take(&mut s.fonts)) {if f!=0 {DeleteObject(f as _);}}
             PostQuitMessage(0);
             0
         }
@@ -707,7 +694,6 @@ fn menu_labels(path: &str) -> &'static [&'static str] {
 const MENU_W: i32 = 270;
 const MENU_ITEM_H: i32 = 32;
 const MENU_PAD: i32 = 6;
-const DANGER: Rgb = (248, 113, 113);
 
 struct MenuSt {
     x: i32,
@@ -781,7 +767,7 @@ struct View {
     text: Vec<u16>,
     pos: usize,
     selection: std::ops::Range<usize>,
-    rows: Vec<(String, String, isize, bool)>, // title, subtitle, icon, settings
+    rows: Vec<(String, String, bool, bool)>, // title, subtitle, is application, settings
     total: usize,
     sel_f: f32,
     caret: bool,
@@ -790,40 +776,6 @@ struct View {
     selected_settings: bool,
     run: bool,
 }
-
-/// A Run-box entry ("cmd", "%appdata%", "control") as a real path the shell has an icon for: %VARIABLES% expanded and a
-/// bare name looked up on PATH like Win+R does. Anything else comes back as it was.
-unsafe fn icon_path(p: &str) -> String {
-    use windows_sys::Win32::Storage::FileSystem::SearchPathW;
-    let mut e = String::new();
-    let mut rest = p;
-    while let Some(a) = rest.find('%') {
-        e.push_str(&rest[..a]);
-        let after = &rest[a + 1..];
-        match after.find('%').and_then(|b| std::env::var(&after[..b]).ok().map(|v| (b, v))) {
-            Some((b, v)) => {
-                e.push_str(&v);
-                rest = &after[b + 1..];
-            }
-            None => {
-                e.push('%');
-                rest = after;
-            }
-        }
-    }
-    e.push_str(rest);
-    if e.contains(['\\', '/', ':']) {
-        return e;
-    }
-    let mut b = [0u16; 520];
-    let n = SearchPathW(null(), wide(&e).as_ptr(), wide(".exe").as_ptr(), b.len() as u32, b.as_mut_ptr(), null_mut()) as usize;
-    if n > 0 && n < b.len() { String::from_utf16_lossy(&b[..n]) } else { e }
-}
-
-// Icons load on a worker thread: SHGetFileInfoW can hang for minutes on a cloud-only file or an offline drive,
-// and on the window thread that froze the card for good (#134). Rows show without an icon until it arrives.
-const WM_ICONS: u32 = WM_APP + 9;
-static ICONS_DONE: std::sync::Mutex<Vec<(String, isize)>> = std::sync::Mutex::new(Vec::new());
 
 /// The input row draws its own caret, so the IME is told where it is: the composition text and the candidate list
 /// then open under the typed text instead of at the card's corner, hidden by it (#138).
@@ -834,6 +786,7 @@ unsafe fn place_ime(h: HWND) {
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let dc = GetDC(h);
+    if dc.is_null() {return;}
     let old = SelectObject(dc, font as _);
     let cx = input_width(dc, &text[..pos]);
     let overflow = (cx - (rc.right - p(24) - p(58) - p(4))).max(0);
@@ -856,42 +809,7 @@ unsafe fn place_ime(h: HWND) {
     ImmReleaseContext(h, imc);
 }
 
-unsafe fn ensure_icons(h: HWND) {
-    st(|s| {
-        if s.icons.len() > 300 {
-            for (_, i) in s.icons.drain() {
-                if i != 0 {
-                    DestroyIcon(i as _);
-                }
-            }
-        }
-    });
-    // a pending path is cached as 0 at once, so it is asked for only once even if its worker never returns
-    let need: Vec<String> = st(|s| {
-        let need: Vec<String> = s.results.iter().skip(s.top).take(MAX_ROWS).filter(|p| (s.run || settings_catalog::title(p).is_none()) && !s.icons.contains_key(*p)).cloned().collect();
-        need.iter().for_each(|p| _ = s.icons.insert(p.clone(), 0));
-        need
-    });
-    if need.is_empty() {
-        return;
-    }
-    let hw = h as isize;
-    std::thread::spawn(move || unsafe {
-        use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        for p in need {
-            let mut fi: SHFILEINFOW = zeroed();
-            let path = wide(&icon_path(&p));
-            SHGetFileInfoW(path.as_ptr(), 0x80, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
-            ICONS_DONE.lock().unwrap().push((p, fi.hIcon as isize));
-            PostMessageW(hw as HWND, WM_ICONS, 0, 0); // each icon shows as soon as it is ready
-        }
-        if hr >= 0 { windows_sys::Win32::System::Com::CoUninitialize(); }
-    });
-}
-
 unsafe fn paint(h: HWND) {
-    ensure_icons(h);
     let v = st(|s| View {
         scale: s.scale,
         fonts: s.fonts,
@@ -900,7 +818,7 @@ unsafe fn paint(h: HWND) {
         selection: s.edit.selection(),
         rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
             let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
-            (a, b, s.icons.get(p).copied().unwrap_or(0), !s.run && settings_catalog::title(p).is_some())
+            (a, b, s.run || is_app(p), !s.run && settings_catalog::title(p).is_some())
         }).collect(),
         total: s.results.len(),
         sel_f: s.sel_f,
@@ -918,46 +836,50 @@ unsafe fn paint(h: HWND) {
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let (w, hgt) = (rc.right, rc.bottom);
-    let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, hgt);
-    let old = SelectObject(mem, bmp);
-    draw(mem, w, hgt, &v);
-    BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(h, &ps);
+    if !dc.is_null() && w>0 && hgt>0 {
+        let mem=CreateCompatibleDC(dc);
+        let (bmp,bits)=if mem.is_null(){(null_mut(),null_mut())}else{blur::buffer(dc,w,hgt)};
+        let old=if bmp.is_null(){null_mut()}else{SelectObject(mem,bmp)};
+        if !old.is_null() && old as isize != -1 {
+            draw(mem,w,hgt,&v);
+            blur::present(dc,mem,bits,w,hgt);
+            SelectObject(mem,old);
+        } else {
+            // On GDI allocation failure, draw an opaque fallback directly.
+            blur::disable(h);
+            draw(dc,w,hgt,&v);
+        }
+        if !bmp.is_null(){DeleteObject(bmp);}
+        if !mem.is_null(){DeleteDC(mem);}
+    }
+    EndPaint(h,&ps);
 }
 
-unsafe fn fill(dc: HDC, l: i32, t: i32, r: i32, b: i32, c: Rgb) {
-    let br = CreateSolidBrush(rgb(c));
-    FillRect(dc, &RECT { left: l, top: t, right: r, bottom: b }, br);
-    DeleteObject(br);
+unsafe fn fill(dc:HDC,l:i32,t:i32,r:i32,b:i32,c:Rgb){
+    let br=GetStockObject(DC_BRUSH);
+    if !br.is_null(){SetDCBrushColor(dc,rgb(c));FillRect(dc,&RECT{left:l,top:t,right:r,bottom:b},br);}
 }
-
-unsafe fn round_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb) {
-    let r = if style().square() { 0.5 } else { r }; // a hair of a radius: zero-size arcs would drop the whole shape
-    let mut path: *mut GpPath = null_mut();
-    GdipCreatePath(FillModeAlternate, &mut path);
-    let d = r * 2.0;
-    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
-    let mut b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(argb(c), &mut b);
-    GdipFillPath(g, b as *mut GpBrush, path);
-    GdipDeleteBrush(b as *mut GpBrush);
-    GdipDeletePath(path);
+unsafe fn round_rect(dc:HDC,x:f32,y:f32,w:f32,h:f32,r:f32,c:Rgb){
+    let (x,y,w,h)=(x.round() as i32,y.round() as i32,w.round() as i32,h.round() as i32);
+    if w<=0||h<=0{return;}
+    let d=if style().square(){1}else{(r*2.0).round() as i32};
+    let brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+    let pen=SelectObject(dc,GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc,rgb(c));RoundRect(dc,x,y,x+w,y+h,d.max(1),d.max(1));
+    if !pen.is_null(){SelectObject(dc,pen);}if !brush.is_null(){SelectObject(dc,brush);}
 }
 
 unsafe fn text(dc: HDC, font: isize, c: Rgb, mut r: RECT, s: &str, flags: u32) {
     let w: Vec<u16> = s.encode_utf16().collect();
     let old = SelectObject(dc, font as _);
+    if blur::live() {
+        let mut shadow=RECT{left:r.left+1,top:r.top+1,right:r.right+1,bottom:r.bottom+1};
+        SetTextColor(dc,rgb((1,1,1)));
+        DrawTextW(dc,w.as_ptr(),w.len() as i32,&mut shadow,flags|DT_NOPREFIX);
+    }
     SetTextColor(dc, rgb(c));
     DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut r, flags | DT_NOPREFIX);
-    SelectObject(dc, old);
+    if !old.is_null() && old as isize != -1 {SelectObject(dc, old);}
 }
 
 unsafe fn input_click(h: HWND, x: i32, extend: bool) {
@@ -990,21 +912,17 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let s = v.scale;
     let p = |x: i32| (x as f32 * s).round() as i32;
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, 0, 0, w, hgt, c_bg());
+    fill(dc, 0, 0, w, hgt, if blur::live(){(0,0,0)}else{c_bg()});
 
     let (rows_top, row_h) = (p(INPUT_H + PAD), ROW_H as f32 * s);
     let nrows = v.rows.len();
 
     // anti-aliased shapes first, then text on top
-    let mut g: *mut GpGraphics = null_mut();
-    GdipCreateFromHDC(dc, &mut g);
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     if nrows > 0 {
         let y = rows_top as f32 + v.sel_f * row_h;
-        round_rect(g, p(PAD) as f32, y + 2.0 * s, (w - 2 * p(PAD)) as f32, row_h - 4.0 * s, 10.0 * s, c_sel());
-        round_rect(g, p(PAD + 4) as f32, y + row_h / 2.0 - 10.0 * s, 3.0 * s, 20.0 * s, 1.5 * s, c_accent());
+        round_rect(dc, p(PAD) as f32, y + 2.0 * s, (w - 2 * p(PAD)) as f32, row_h - 4.0 * s, 10.0 * s, c_sel());
+        round_rect(dc, p(PAD + 4) as f32, y + row_h / 2.0 - 10.0 * s, 3.0 * s, 20.0 * s, 1.5 * s, c_accent());
     }
-    GdipDeleteGraphics(g);
 
     // input row
     let mid = p(INPUT_H) / 2;
@@ -1024,6 +942,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         let overflow = (cx - (area.right - area.left - p(4))).max(0);
         let x = area.left - overflow;
         let saved = SaveDC(dc);
+        if saved==0 {return;}
         IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
         if !v.selection.is_empty() {
             fill(dc, x + sl, mid - p(15), x + sr, mid + p(15), c_sel());
@@ -1043,18 +962,18 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     }
     if nrows == 0 {
         if !v.text.is_empty() {
-            text(dc, v.fonts[F_NAME], c_dim(), RECT { left: 0, top: rows_top, right: w, bottom: rows_top + row_h as i32 }, winrust_common::t!("Нет результатов", "No matches yet; F5 to continue scanning", ja: "結果なし", pt: "Nada encontrado", zh: "无结果"), DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            text(dc, v.fonts[F_NAME], c_dim(), RECT { left: 0, top: rows_top, right: w, bottom: rows_top + row_h as i32 }, winrust_common::t!("Нет результатов", "No matches yet; F5 to continue / F3 Windows Search", ja: "結果なし", pt: "Nada encontrado", zh: "无结果"), DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         }
         return;
     }
 
-    for (i, (name, sub, icon, settings)) in v.rows.iter().enumerate() {
+    for (i, (name, sub, app, settings)) in v.rows.iter().enumerate() {
         let y0 = rows_top + (i as f32 * row_h) as i32;
-        let isz = p(28);
         if *settings {
             text(dc, v.fonts[F_ICON], c_accent(), RECT { left: p(PAD + 16), top: y0, right: p(PAD + 44), bottom: y0 + row_h as i32 }, "\u{E713}", DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        } else if *icon != 0 {
-            DrawIconEx(dc, p(PAD + 16), y0 + (row_h as i32 - isz) / 2, *icon as _, isz, isz, 0, null_mut(), DI_NORMAL);
+        } else {
+            let glyph=if *app {"\u{E7B8}"}else{"\u{E8A5}"};
+            text(dc,v.fonts[F_ICON],c_dim(),RECT{left:p(PAD+16),top:y0,right:p(PAD+44),bottom:y0+row_h as i32},glyph,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         }
         let (left, right) = (p(PAD + 16 + 28 + 14), w - p(PAD + 14));
         text(dc, v.fonts[F_NAME], c_text(), RECT { left, top: y0 + p(7), right, bottom: y0 + p(29) }, name, DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1082,14 +1001,10 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     if let Some((l, t, hot, actions)) = v.menu {
         let (mw, pad, ih) = (p(MENU_W), p(MENU_PAD), p(MENU_ITEM_H));
         let mh = pad * 2 + actions.len() as i32 * ih;
-        let mut g: *mut GpGraphics = null_mut();
-        GdipCreateFromHDC(dc, &mut g);
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        round_rect(g, l as f32, t as f32, mw as f32, mh as f32, 10.0 * s, c_border());
-        round_rect(g, (l + 1) as f32, (t + 1) as f32, (mw - 2) as f32, (mh - 2) as f32, 9.0 * s, c_menu_bg());
-        round_rect(g, (l + pad) as f32, (t + pad + hot as i32 * ih) as f32, (mw - 2 * pad) as f32, ih as f32, 7.0 * s, c_menu_hot());
-        GdipDeleteGraphics(g);
-        for (i, label) in actions.iter().enumerate() {
+        round_rect(dc, l as f32, t as f32, mw as f32, mh as f32, 10.0 * s, c_border());
+        round_rect(dc, (l + 1) as f32, (t + 1) as f32, (mw - 2) as f32, (mh - 2) as f32, 9.0 * s, c_menu_bg());
+        round_rect(dc, (l + pad) as f32, (t + pad + hot as i32 * ih) as f32, (mw - 2 * pad) as f32, ih as f32, 7.0 * s, c_menu_hot());
+            for (i, label) in actions.iter().enumerate() {
             let y0 = t + pad + i as i32 * ih;
             let c = c_text();
             text(dc, v.fonts[F_PATH], c, RECT { left: l + pad + p(12), top: y0, right: l + mw - pad, bottom: y0 + ih }, label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -1097,62 +1012,33 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     }
 }
 
+const WM_SWITCH_MODE:u32=WM_APP+10;
 fn main() {
-    let run_mode = std::env::args().any(|a| a == "--run");
-    let hotkey = std::env::args().any(|a| a == "--hotkey");
+    let run_mode=std::env::args().any(|a|a=="--run");
     unsafe {
+        // Guard both direct launches and the helper. Never wait on an old process.
+        let name=wide("Local\\CakeToolsSearchRun-v103");
+        let mutex=CreateMutexW(null(),0,name.as_ptr());
+        let error=GetLastError();
+        if mutex.is_null(){return;}
+        let cls=wide("CakeToolsSearchRun-v103");
+        if error==ERROR_ALREADY_EXISTS {
+            let h=FindWindowW(cls.as_ptr(),null());
+            if !h.is_null(){let _=PostMessageW(h,WM_SWITCH_MODE,run_mode as usize,0);}
+            CloseHandle(mutex);return;
+        }
         SetProcessDPIAware();
-        let dc = GetDC(null_mut());
-        let scale = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
-        ReleaseDC(null_mut(), dc);
-
-        let (mut token, mut input): (usize, GdiplusStartupInput) = (0, zeroed());
-        input.GdiplusVersion = 1;
-        GdiplusStartup(&mut token, &input, null_mut());
-
-        let hi = GetModuleHandleW(null());
-        let cls = wide("WinRustRebuildSearch");
-        RegisterClassW(&WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hi,
-            hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: null_mut(),
-            lpszMenuName: null(),
-            lpszClassName: cls.as_ptr(),
-        });
-        let main = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.as_ptr(), wide("rs launcher").as_ptr(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), hi, null());
-        if main.is_null() {
-            let msg = wide(&format!("cannot create window (error {})", GetLastError()));
-            MessageBoxW(null_mut(), msg.as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
-            return;
-        }
-
-        st(|s| s.scale = scale);
-        apply_style(main);
-
-        if hotkey && RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
-            MessageBoxW(main, wide("Alt+Space is already in use. Opening without the hotkey.").as_ptr(), wide("WinRust Search").as_ptr(), MB_ICONINFORMATION);
-        } else if hotkey { RESIDENT.store(true, std::sync::atomic::Ordering::Relaxed); }
-        show(main, run_mode);
-        if !run_mode {
-            if let Some(q) = std::env::args().skip_while(|a| a != "--query").nth(1) {
-                st(|s| s.edit.reset(&q.encode_utf16().collect::<Vec<_>>()));
-                refresh(main);
-            }
-        }
-        let mut msg: MSG = zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if hotkey { UnregisterHotKey(main, 1); }
-        windows_sys::Win32::Graphics::GdiPlus::GdiplusShutdown(token);
+        let hi=GetModuleHandleW(null());
+        if RegisterClassW(&WNDCLASSW{style:0,lpfnWndProc:Some(wndproc),cbClsExtra:0,cbWndExtra:0,hInstance:hi,hIcon:null_mut(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:null_mut(),lpszMenuName:null(),lpszClassName:cls.as_ptr()})==0 {CloseHandle(mutex);return;}
+        let main=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,cls.as_ptr(),wide("CakeTools Search / Run").as_ptr(),WS_POPUP,0,0,10,10,null_mut(),null_mut(),hi,null());
+        if main.is_null(){let msg=wide(&format!("Cannot create window (error {})",GetLastError()));MessageBoxW(null_mut(),msg.as_ptr(),wide("CakeTools").as_ptr(),MB_ICONERROR);CloseHandle(mutex);return;}
+        blur::enable(main);
+        show(main,run_mode);
+        if !run_mode {if let Some(q)=std::env::args().skip_while(|a|a!="--query").nth(1){st(|s|s.edit.reset(&q.encode_utf16().collect::<Vec<_>>()));refresh(main);}}
+        let mut msg:MSG=zeroed();
+        loop {let result=GetMessageW(&mut msg,null_mut(),0,0);if result<=0{if result<0{DestroyWindow(main);}break;}TranslateMessage(&msg);DispatchMessageW(&msg);}
+        CloseHandle(mutex);
     }
 }
 
-
-fn results_text(n: usize) -> String { format!("{n} matches (limited index)") }
+fn results_text(n: usize) -> String { format!("{n} matches (bounded search)") }

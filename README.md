@@ -1,41 +1,42 @@
-# CakeTools v1.0.2 — Settings & Hotkey Update
+# CakeTools v1.0.3 — Search & Run Lite
 
-Standalone Windows tools derived from WinRust MacOS Cake v1.2.0. Windows Explorer remains the system shell. No installer, ShellCore, Topbar, Explorer replacement or Settings replacement.
+Native, portable Win32 tools for Windows 11 x64. Explorer remains the Windows shell. Two executables: `cake-hotkeys.exe` and `rust-search.exe` (shared Search/Run UI). No custom Task Manager, service, scheduled task, driver or permanent graphics window.
 
-| Shortcut | Tool |
+| Shortcut | Action |
 |---|---|
-| Win (alone) | Suppress Start menu while helper is active |
-| Win + S | Rust Search |
-| Win + R | Rust Run |
-| Ctrl + Shift + Esc | Rust Task Manager |
+| Win+S | Search apps, Windows Settings and files |
+| Win+R | Run command, path, URL or document |
+| Win alone, Ctrl+Shift+Esc, Win+Shift+S and other shortcuts | Stock Windows behavior |
 
-## v1.0.2
+## v1.0.3 changes
 
-- Search now includes a small built-in catalog of 72 Windows Settings pages, independent of WSearch. Search `graphic settings`, `graphics settings`, `GPU settings` or `refresh rate` and press Enter to launch the matching `ms-settings:` URI. Availability depends on Windows version, edition and hardware; this is not a complete clone of the localized stock Settings index.
-- Standalone left/right Win presses are intended to suppress Start while the hotkey helper is active. Other Windows shortcuts are passed through; Start remains accessible by mouse or Ctrl+Esc. Stop the helper to restore standalone Win. Validate the behavior on Windows before release.
-- Search avoids stale worker-result publication and redundant icon lookup; no new service, dependency, polling timer or registry change. Existing Task Manager, TextInputFix and stock backup/restore are retained.
+- Removed the Task Manager plugin, hotkey, build dependencies and stock-disable script. No new IFEO, NoRun, WSearch or service changes.
+- Both cards request a DWM acrylic backdrop with a low (~20%) accent tint. Actual blur and transparency are Windows-controlled; the request may be ignored or look stronger on certain builds. If the accent API rejects the request, try the documented transient backdrop, then use a solid fallback. Use `--solid` for a direct launch, or set the environment variable `CAKETOOLS_SOLID=1` before starting the helper to disable glass. Foreground text stays opaque.
+- Removed layered-window fade/slide animation and GDI+ drawing. One temporary GDI buffer per paint, released immediately. No wallpaper capture, custom GPU device, persistent surface or animation timer. Static caret; one debounce timer only while typing. Generic glyphs replace shell-loaded file icons.
+- Search uses a single lazy worker, newest-query mailbox and bounded streaming traversal (80 file matches, 24 directory levels, 60,000 visits per scan; F5 continues until exhausted). No USN/MFT index, no 100,000-path cache. Prioritizes Start Menu shortcuts, Settings and user folders; all fixed drives are considered but coverage is intentionally incomplete. F3 opens stock Windows Search for broader coverage. No automatic elevation, no service dependency for the built-in catalog.
+- Run shows typed commands and known/history suggestions immediately; bounded disk/registry enumeration and local folder suggestions are asynchronous. History and undo are bounded. Explicit ShellExecute is still supported. Remote/removable folder autocomplete is not scanned; explicit commands can still open those locations.
+- Singleton helper and singleton card; Esc, losing focus and launching a result close the UI process. Repeated same shortcut toggles the visible card; the other switches mode. A rapid key press while the window is still starting may be ignored. Only the helper remains while idle; no CPU/GPU polling timer. Hotkey interception remains best effort with elevated/secure desktops and Windows policies.
 
-## Search controls
+## Upgrade from v1.0.2
 
-- Enter: open selected result.
-- Ctrl + Enter: show in folder.
-- Ctrl + Shift + Enter: run as administrator (standard Windows elevation).
-- Right-click: Open, Show in folder, Run as administrator.
-- Search publishes Settings results immediately after the typing debounce, publishes app results early, ranks applications ahead of files, deduplicates app shortcuts and reports launch errors.
-- Search and Run support Ctrl+C/V/X/A/Z, selection with Shift+arrow keys, Home/End, and Ctrl+arrow word navigation. Task Manager is unchanged.
+1. In the **old** binary directory, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-CakeTools.ps1 -Mode Disable`. Close any old custom Task Manager windows.
+2. **Only if you previously ran Disable-Stock.ps1**, use the old `Restore-Stock.ps1` in an Administrator PowerShell (the saved stock configuration is needed). This restores previous settings including the matching Task Manager redirect; sign out/in if necessary. v1.0.3 retains the legacy restoration scripts, but does not apply any new restrictions. Do not delete unknown IFEO or policy values. If the old backup is missing, inspect the old overrides manually before changing anything.
+3. Extract the new artifact into a separate permanent folder. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-CakeTools.ps1 -Mode Start` as the ordinary interactive user. To enable at login use `-Mode Enable`, to stop use `-Mode Stop`, to remove its Startup shortcut use `-Mode Disable`. Don't move the active folder.
 
-## Build (Windows, PowerShell 5.1)
+## Controls
 
-Requires Rust GNU target `x86_64-pc-windows-gnu`, Git and MSYS2 MINGW64 binutils. Run `./Build-CakeTools.ps1`. Existing output is never overwritten; use `-Output` to choose another folder. The output contains the three EXEs, scripts and hashes. Search and Run share one EXE.
+Enter opens selected result, Ctrl+Enter reveals a Search file, Ctrl+Shift+Enter explicitly elevates a Search file, right-click opens its context menu. Run starts selected command without automatic elevation; Tab completes it. Esc closes, F2 switches Run/Search, F3 opens native Search, F5 continues a bounded Search scan. Clipboard Ctrl+C/V/X/A/Z, selection and Unicode/IME behavior are retained. Settings results use the built-in URI catalog, including graphics settings and refresh rate.
 
-## Use
+## Build
 
-In output folder: `./Run-CakeTools.ps1 -Mode Start`, test all three shortcuts, then `./Run-CakeTools.ps1 -Mode Enable` for Startup. Do not move the active bin directory.
+GitHub Actions: select **Build CakeTools Windows x64**, Run workflow on the desired branch, and download `CakeTools-Windows-x64-v1.0.3` from Artifacts after success. The workflow compiles and runs unit tests on Windows; it does not test the real desktop or publish a release automatically. Local build requires Rust stable, the `x86_64-pc-windows-gnu` target and MSYS2 MINGW64 GCC/binutils. Run `./Build-CakeTools.ps1 -Output <new-directory>`.
 
-Optional stock restrictions, from PowerShell Administrator in the output directory: `./Disable-Stock.ps1`. To undo: `./Restore-Stock.ps1`. Keep the saved backup in LocalAppData/CakeTools. Legacy manual changes can be restored using CakeTools-WSearch-Backup.xml.
+## Memory and limitations
 
-Stock restrictions are opt-in, not a supported complete Windows 10 Search removal. These machine/user changes are optional and reversible but may interfere with Windows features. Do not use them if a dependable stock recovery path is required. They stop/disable WSearch, set a SearchApp IFEO debugger, set NoRun and redirect taskmgr via IFEO to a copy in Program Files. Search from Start/Explorer/Outlook may be affected; NoRun affects stock Run/New Task; keep a PowerShell window available. Restore scripts remove only matching overrides and restore saved service settings. Previously overwritten NoRun cannot be reconstructed. Test screenshot, Start, MyDockFinder and other shell functions. The current user account is affected by NoRun; IFEO and WSearch are machine-wide. No Windows binaries are deleted, no UAC/Winlogon changes. No promised system RAM saving.
+`./Run-CakeTools.ps1 -Mode Status` shows Working Set and Private Memory. When both cards are closed, there should be no `rust-search.exe` process (except a short shutdown transition or modal launch dialog). The helper has a bounded two-entry channel, one launcher thread and one child handle. While the card is open, DWM, DLLs, GDI surfaces, filesystem/registry lookups and undo history use memory. **No guarantee of <1 MiB total RAM or VRAM, or <1 MiB leak growth, without measured Windows results.** At 100% DPI, a 680×470 32-bit paint buffer alone is about 1.22 MiB before DWM. The buffer is temporary, not a leak. The UI uses no explicit dedicated GPU allocation. DWM can use shared/dedicated graphics memory.
 
-## Source and licensing
+See AUDIT-v1.0.3.md for static-review findings and manual verification. This source was not compiled or visually tested in the editing environment. Retain v1.0.2 for rollback until the new build is verified.
 
-Original WinRust: https://github.com/Lemxy/WinRust. Source from WinRust MacOS Cake commit in source-commit.txt plus SearchFix and AdminFix patches applied before publishing, followed by TextInputFix and the v1.0.2 Settings/hotkey changes. No installer or prebuilt executables in the repository. Retain upstream licenses, contributors and notices. Shared code may retain the WinRustRebuild configuration name and upstream fallbacks. Windows Search fallback may be degraded when stock restrictions are enabled.
+## Licensing
+
+Original WinRust: https://github.com/Lemxy/WinRust. Preserve `source-commit.txt`, licenses, contributors and notices. See NOTICE.md for historical provenance and third-party rights. No licensing or Windows compatibility certification is implied.
