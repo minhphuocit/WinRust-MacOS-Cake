@@ -837,6 +837,10 @@ unsafe fn paint(h: HWND) {
     GetClientRect(h, &mut rc);
     let (w, hgt) = (rc.right, rc.bottom);
     if !dc.is_null() && w>0 && hgt>0 {
+        if !blur::live() {
+            // Solid mode needs no alpha conversion or off-screen bitmap.
+            draw(dc,w,hgt,&v);
+        } else {
         let mem=CreateCompatibleDC(dc);
         let (bmp,bits)=if mem.is_null(){(null_mut(),null_mut())}else{blur::buffer(dc,w,hgt)};
         let old=if bmp.is_null(){null_mut()}else{SelectObject(mem,bmp)};
@@ -851,6 +855,7 @@ unsafe fn paint(h: HWND) {
         }
         if !bmp.is_null(){DeleteObject(bmp);}
         if !mem.is_null(){DeleteDC(mem);}
+        }
     }
     EndPaint(h,&ps);
 }

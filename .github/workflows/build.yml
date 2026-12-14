@@ -12,7 +12,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Rust Windows GNU target
         shell: pwsh
         run: |
@@ -48,6 +48,6 @@ jobs:
           if (Compare-Object $actual @('cake-hotkeys.exe','rust-search.exe')) { throw 'Unexpected executable set' }
       - uses: actions/upload-artifact@v4
         with:
-          name: CakeTools-Windows-x64-v1.0.3
+          name: CakeTools-Windows-x64-v1.0.4
           path: ${{ runner.temp }}/CakeTools-Bin/
           if-no-files-found: error

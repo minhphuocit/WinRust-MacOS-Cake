@@ -1,0 +1,11 @@
+# v1.0.4 corrective review
+
+- Confirmed source defect: `common/src/style.rs` imported `windows_sys::Win32::Graphics::GdiPlus` even though no workspace crate enables `Win32_Graphics_GdiPlus`. The unused backdrop implementation has been removed rather than adding a graphics dependency. No remaining callers.
+- Restored the original standalone left/right Win key state machine and ordered mask/release injection. Win+R/S handling remains unchanged; other key combinations and stock Task Manager are not intercepted. Elevated or secure desktops and failed input injection may still allow Start to open. Regression tests cover both Win keys, repeat, other shortcuts, modifiers, and dual Win keys.
+- Solid fallback no longer allocates an off-screen bitmap; glass still uses a temporary DIB and Windows DWM. No fake working-set trimming. Removed the permanent launcher worker: the keyboard hook posts a bounded thread message, the message loop starts at most one short-lived worker, and the worker is joined after it finishes. One latest pending action is retained. No resident worker, timer, service, or Startup changes.
+- Build workflow updates checkout to v5, retains GNU/MinGW to avoid a toolchain migration during this fix, and prints each Cargo stage. The screenshot only exposes exit code 1; remote detailed job logs were not accessible. MINGW64 deprecation is a separate warning, not proven to cause failure.
+- RAM goal: less than 1 MiB is a target, not a verified limit; Rust, loaded DLLs, stacks, Windows UI/compositor and graphics surfaces have overhead. The helper no longer keeps a launcher worker or channel while idle; it uses one transient worker and bounded pending action state. UI exits on close. Do not label the new release as tested before CI and Windows desktop validation.
+
+## Verification still needed
+
+Run GitHub Actions on main and inspect any failing step. On Windows 11, run the helper manually; test left and right Win alone, Win+R/S, Win+E, Win+Shift+S, Ctrl+Shift+Esc, key repeats, and stopping the helper. Compare working set/private bytes when idle and after repeated UI open/close. Visually check glass. No Rust compiler or Windows runtime was available in the editing environment.

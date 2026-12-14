@@ -1,4 +1,4 @@
-# CakeTools v1.0.3 — Search & Run Lite
+# CakeTools v1.0.4 — Search & Run Lite
 
 Native, portable Win32 tools for Windows 11 x64. Explorer remains the Windows shell. Two executables: `cake-hotkeys.exe` and `rust-search.exe` (shared Search/Run UI). No custom Task Manager, service, scheduled task, driver or permanent graphics window.
 
@@ -6,7 +6,15 @@ Native, portable Win32 tools for Windows 11 x64. Explorer remains the Windows sh
 |---|---|
 | Win+S | Search apps, Windows Settings and files |
 | Win+R | Run command, path, URL or document |
-| Win alone, Ctrl+Shift+Esc, Win+Shift+S and other shortcuts | Stock Windows behavior |
+| Win alone | Suppressed while helper is running (best effort) |
+| Ctrl+Shift+Esc, Win+Shift+S and other shortcuts | Stock Windows behavior |
+
+## v1.0.4 changes
+
+- Restored standalone Win suppression from v1.0.2 without restoring its Task Manager hook or registry policy changes. Physical key-up is passed through if synthetic release injection fails.
+- Removed the remaining unused GDI+ backdrop implementation, which referenced a disabled windows-sys feature. Solid fallback draws directly without a full-size temporary bitmap.
+- Updated checkout action and build-stage diagnostics. The existing GNU toolchain is retained for compatibility.
+- Manual launch: double-click `cake-hotkeys.exe` with `rust-search.exe` alongside it. No Startup registration is needed.
 
 ## v1.0.3 changes
 
@@ -29,13 +37,13 @@ Enter opens selected result, Ctrl+Enter reveals a Search file, Ctrl+Shift+Enter 
 
 ## Build
 
-GitHub Actions: select **Build CakeTools Windows x64**, Run workflow on the desired branch, and download `CakeTools-Windows-x64-v1.0.3` from Artifacts after success. The workflow compiles and runs unit tests on Windows; it does not test the real desktop or publish a release automatically. Local build requires Rust stable, the `x86_64-pc-windows-gnu` target and MSYS2 MINGW64 GCC/binutils. Run `./Build-CakeTools.ps1 -Output <new-directory>`.
+GitHub Actions: select **Build CakeTools Windows x64**, Run workflow on the desired branch, and download `CakeTools-Windows-x64-v1.0.4` from Artifacts after success. The workflow compiles and runs unit tests on Windows; it does not test the real desktop or publish a release automatically. Local build requires Rust stable, the `x86_64-pc-windows-gnu` target and MSYS2 MINGW64 GCC/binutils. Run `./Build-CakeTools.ps1 -Output <new-directory>`.
 
 ## Memory and limitations
 
-`./Run-CakeTools.ps1 -Mode Status` shows Working Set and Private Memory. When both cards are closed, there should be no `rust-search.exe` process (except a short shutdown transition or modal launch dialog). The helper has a bounded two-entry channel, one launcher thread and one child handle. While the card is open, DWM, DLLs, GDI surfaces, filesystem/registry lookups and undo history use memory. **No guarantee of <1 MiB total RAM or VRAM, or <1 MiB leak growth, without measured Windows results.** At 100% DPI, a 680×470 32-bit paint buffer alone is about 1.22 MiB before DWM. The buffer is temporary, not a leak. The UI uses no explicit dedicated GPU allocation. DWM can use shared/dedicated graphics memory.
+`./Run-CakeTools.ps1 -Mode Status` shows Working Set and Private Memory. When both cards are closed, there should be no `rust-search.exe` process (except a short shutdown transition or modal launch dialog). The helper has a bounded posted-request flag, one latest pending action, and at most one transient launcher thread. No launcher thread is kept while idle. One child handle is retained for singleton launch coordination. While the card is open, DWM, DLLs, GDI surfaces, filesystem/registry lookups and undo history use memory. **No guarantee of <1 MiB total RAM or VRAM, or <1 MiB leak growth, without measured Windows results.** At 100% DPI, a 680×470 32-bit paint buffer alone is about 1.22 MiB before DWM. The buffer is temporary, not a leak. The UI uses no explicit dedicated GPU allocation. DWM can use shared/dedicated graphics memory.
 
-See AUDIT-v1.0.3.md for static-review findings and manual verification. This source was not compiled or visually tested in the editing environment. Retain v1.0.2 for rollback until the new build is verified.
+See AUDIT-v1.0.4.md for the latest static-review findings and manual verification; AUDIT-v1.0.3.md is historical. This source was not compiled or visually tested in the editing environment. Retain v1.0.2 for rollback until the new build is verified.
 
 ## Licensing
 

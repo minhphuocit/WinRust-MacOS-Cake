@@ -26,7 +26,7 @@ function StartHelper {
         Start-Sleep -Milliseconds 800
         if ($p.HasExited) { throw 'Hotkey helper exited. Check cake-hotkeys.log.' }
     }
-    Write-Host 'Hotkey helper started. Win+S / Win+R only. Stock Win, Ctrl+Shift+Esc and Win+Shift+S remain available.'
+    Write-Host 'Hotkey helper started. Win+S / Win+R; standalone Win suppressed. Ctrl+Shift+Esc and Win+Shift+S remain available.'
 }
 switch ($Mode) {
     'Start' { StartHelper }

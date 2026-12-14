@@ -3,11 +3,12 @@
 use std::{
     fs::OpenOptions, io::Write, path::{Path, PathBuf},
     process::{Child, Command, Stdio}, ptr::null_mut,
-    sync::{OnceLock, atomic::{AtomicU32, Ordering::Relaxed}, mpsc::{self, SyncSender}},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    thread::JoinHandle,
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    System::{LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -25,8 +26,42 @@ impl Action {
         }
     }
 }
-static QUEUE: OnceLock<SyncSender<Action>> = OnceLock::new();
+// No channel or launcher thread while idle. The hook only posts a bounded
+// request to its own message loop. A transient worker performs process I/O.
+const WM_LAUNCH: u32 = WM_APP + 1;
+const WM_LAUNCH_DONE: u32 = WM_APP + 2;
+static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static REQUEST_POSTED: AtomicBool = AtomicBool::new(false);
+fn queue_action(action: Action) -> bool {
+    if REQUEST_POSTED.swap(true, Relaxed) { return true; }
+    let tid = THREAD_ID.load(Relaxed);
+    if tid != 0 && unsafe { PostThreadMessageW(tid, WM_LAUNCH, action as usize, 0) } != 0 {
+        true
+    } else {
+        REQUEST_POSTED.store(false, Relaxed);
+        false
+    }
+}
 static HELD: AtomicU32 = AtomicU32::new(0);
+// Low-level hook runs on the message-loop thread; no additional polling or timer.
+// Bits 0/1: physical left/right Win held. Bit 2: another key participated.
+static WIN_STATE: AtomicU32 = AtomicU32::new(0);
+fn win_transition(state: u32, vk: u32, down: bool, other_modifier: bool) -> (u32, bool) {
+    let bit = match vk { 0x5b => 1, 0x5c => 2, _ => 0 };
+    if bit == 0 {
+        return (if down && state & 3 != 0 { state | 4 } else { state }, false);
+    }
+    if down {
+        if state & bit != 0 { return (state, false); } // autorepeat
+        let chord = state & 3 != 0 || other_modifier;
+        return (state | bit | if chord { 4 } else { 0 }, false);
+    }
+    if state & bit == 0 { return (state, false); } // hook started mid-press
+    let suppress = state == bit && !other_modifier;
+    let remaining = state & !bit;
+    (if remaining & 3 == 0 { 0 } else { remaining | 4 }, suppress)
+}
+
 fn log(root: &Path, message: &str) {
     // No keystrokes, input text, window titles or other personal data are logged.
     let path=root.join("cake-hotkeys.log");
@@ -47,6 +82,20 @@ fn consume_win_release() {
     }
     unsafe { SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
 }
+// Queue the menu-mask key and replacement Win key-up in one ordered SendInput batch.
+// Forward the physical release if injection fails (e.g. UIPI blocks it).
+fn suppress_standalone_win(vk: u32) -> bool {
+    let mut inputs: [INPUT; 3] = unsafe { std::mem::zeroed() };
+    for (i, input) in inputs.iter_mut().enumerate() {
+        input.r#type = INPUT_KEYBOARD;
+        input.Anonymous.ki = KEYBDINPUT {
+            wVk: if i == 2 { vk as u16 } else { 0xE8 }, wScan: 0,
+            dwFlags: match i { 0 => 0, 1 => KEYEVENTF_KEYUP, _ => KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY },
+            time: 0, dwExtraInfo: 0,
+        };
+    }
+    unsafe { SendInput(3, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) == 3 }
+}
 fn matches_modifiers(win: bool, ctrl: bool, shift: bool, alt: bool) -> bool {
     win && !ctrl && !shift && !alt
 }
@@ -54,6 +103,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 && l != 0 {
         let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
         if k.flags & LLKHF_INJECTED == 0 {
+            let msg = w as u32;
+            if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let win_key = matches!(k.vkCode, 0x5b | 0x5c);
+                let modifier = win_key && (pressed(VK_CONTROL) || pressed(VK_SHIFT) || pressed(VK_MENU));
+                let (state, suppress) = win_transition(WIN_STATE.load(Relaxed), k.vkCode, down, modifier);
+                WIN_STATE.store(state, Relaxed);
+                if suppress && suppress_standalone_win(k.vkCode) { return 1; }
+                // A failed injection passes the physical Win release through.
+            }
             if let Some(action) = Action::from_vk(k.vkCode) {
                 let bit = action.bit();
                 let msg = w as u32;
@@ -65,7 +124,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     let win = pressed(VK_LWIN) || pressed(VK_RWIN);
                     let matches = matches_modifiers(win, pressed(VK_CONTROL), pressed(VK_SHIFT), pressed(VK_MENU));
                     if matches {
-                        if QUEUE.get().is_some_and(|q| q.try_send(action).is_ok()) {
+                        if queue_action(action) {
                             HELD.fetch_or(bit, Relaxed);
                             consume_win_release();
                             return 1;
@@ -116,25 +175,55 @@ fn run(root: PathBuf) -> Result<(), String> {
     let mutex_error = unsafe { GetLastError() };
     if mutex.is_null() { return Err(format!("CreateMutexW error {mutex_error}")); }
     if mutex_error == ERROR_ALREADY_EXISTS { unsafe { CloseHandle(mutex); } return Ok(()); }
-    let (tx, rx) = mpsc::sync_channel(2);
-    QUEUE.set(tx).map_err(|_| "Queue already initialized".to_string())?;
-    let worker_root = root.clone();
-    std::thread::Builder::new().name("launcher".into()).stack_size(256*1024).spawn(move || {
-        let mut child = None;
-        while let Ok(action) = rx.recv() { launch(&worker_root, action, &mut child); }
-    }).map_err(|e| e.to_string())?;
+    // Create the thread message queue before installing the low-level hook.
+    let tid = unsafe { GetCurrentThreadId() };
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE); }
+    THREAD_ID.store(tid, Relaxed);
     let h = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0) };
     if h.is_null() {
         let err = unsafe { GetLastError() };
         unsafe { CloseHandle(mutex); }
         return Err(format!("SetWindowsHookExW error {err}"));
     }
-    log(&root, "RUNNING: Win+S/R only; all other shortcuts passed through. Use Stop script to restore stock hotkeys.");
-    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    log(&root, "RUNNING: Win+S/R; standalone Win suppressed; other shortcuts passed through. Use Stop script to restore stock hotkeys.");
+    let mut child: Option<Child> = None;
+    let mut worker: Option<JoinHandle<Option<Child>>> = None;
+    let mut pending: Option<Action> = None;
+    let mut generation: usize = 0;
     let result = loop {
         let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if result <= 0 { break result; }
-        unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        if msg.hwnd.is_null() && msg.message == WM_LAUNCH {
+            REQUEST_POSTED.store(false, Relaxed);
+            pending = Some(if msg.wParam == Action::Run as usize { Action::Run } else { Action::Search });
+        } else if !(msg.hwnd.is_null() && msg.message == WM_LAUNCH_DONE) {
+            unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+        // Recover on the next message even if a completion post failed. The
+        // generation prevents an old completion from joining a newer worker.
+        let completed = msg.hwnd.is_null() && msg.message == WM_LAUNCH_DONE && msg.wParam == generation;
+        if completed || worker.as_ref().is_some_and(|w| w.is_finished()) {
+            if let Some(w) = worker.take() {
+                child = w.join().unwrap_or_else(|_| { log(&root, "Launcher thread failed"); None });
+            }
+        }
+        if worker.is_none() {
+            if let Some(action) = pending.take() {
+                generation = generation.wrapping_add(1);
+                let token = generation;
+                let worker_root = root.clone();
+                let mut previous = child.take();
+                match std::thread::Builder::new().name("launcher".into()).stack_size(256*1024).spawn(move || {
+                    launch(&worker_root, action, &mut previous);
+                    unsafe { let _ = PostThreadMessageW(tid, WM_LAUNCH_DONE, token, 0); }
+                    previous
+                }) {
+                    Ok(w) => worker = Some(w),
+                    Err(e) => log(&root, &format!("Cannot start launcher: {e}")),
+                }
+            }
+        }
     };
     unsafe {
         UnhookWindowsHookEx(h);
@@ -163,6 +252,26 @@ mod tests {
         for m in 0..16 {
             assert_eq!(matches_modifiers(m&1!=0,m&2!=0,m&4!=0,m&8!=0),m==1);
         }
+    }
+    #[test] fn standalone_win_only() {
+        for key in [0x5b, 0x5c] {
+            let (s, block) = win_transition(0, key, true, false);
+            assert!(!block);
+            assert_eq!(win_transition(s, key, true, false), (s, false));
+            assert_eq!(win_transition(s, key, false, false), (0, true));
+            for other in [0x45, 0x44, 0x53, 0x52, 0x10, 0x4c] {
+                let (chord, _) = win_transition(s, other, true, false);
+                assert_eq!(win_transition(chord, key, false, false), (0, false));
+            }
+            let (s, _) = win_transition(0, key, true, true);
+            assert_eq!(win_transition(s, key, false, false), (0, false));
+        }
+        assert_eq!(win_transition(0, 0x5b, false, false), (0, false));
+        let (s, _) = win_transition(0, 0x5b, true, false);
+        let (s, _) = win_transition(s, 0x5c, true, false);
+        let (s, block) = win_transition(s, 0x5b, false, false);
+        assert!(!block);
+        assert_eq!(win_transition(s, 0x5c, false, false), (0, false));
     }
     #[test] fn distinct_bits() { assert_eq!(Action::Search.bit()|Action::Run.bit(),3); }
 }
