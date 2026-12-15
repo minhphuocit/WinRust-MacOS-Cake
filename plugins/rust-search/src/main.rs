@@ -369,15 +369,17 @@ unsafe fn open_with_verb(h: HWND, reveal: bool, admin: bool) {
 /// Run mode: starts the selected row (the typed text unless another row was picked), from the user's folder
 /// like the Windows Run box. Only what started goes into the history.
 unsafe fn run_selected(h: HWND, _admin: bool) {
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    if st(|s| s.busy) { return; }
     let Some(line) = st(|s| s.results.get(s.sel).cloned()) else { return };
     let (file, args) = run::split_cmd(&run::expand(&line), |p| std::path::Path::new(p).exists());
     if file.is_empty(){return;}
-    hide(h);
     let (verb, file_w, args_w, dir_w) = (wide("open"), wide(&file), wide(&args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
     let mut ei: SHELLEXECUTEINFOW = zeroed();
     ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    ei.fMask = SEE_MASK_FLAG_NO_UI;
+    // The card exits after launch; wait for the Shell execute operation to finish.
+    ei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    ei.hwnd = h;
     ei.lpVerb = verb.as_ptr();
     ei.lpFile = file_w.as_ptr();
     ei.lpParameters = if args.is_empty() { null() } else { args_w.as_ptr() };
@@ -385,13 +387,18 @@ unsafe fn run_selected(h: HWND, _admin: bool) {
     ei.nShow = SW_SHOWNORMAL;
     use windows_sys::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_APARTMENTTHREADED};
     let hr=CoInitializeEx(null(),COINIT_APARTMENTTHREADED as u32);
+    st(|s| s.busy = true);
     let ok=ShellExecuteExW(&mut ei)!=0;
     let error=GetLastError();
     if hr>=0{CoUninitialize();}
+    st(|s| s.busy = false);
     if ok {
         run::remember(&line);
+        hide(h);
     } else if error != ERROR_CANCELLED {
-        note(&winrust_common::tf!("Не удалось найти «{}». Проверьте имя и попробуйте ещё раз.", "Windows cannot find '{}'. Make sure you typed the name correctly, and then try again.", ja: "Windows が '{}' を見つけられません。名前が正しいか確認して、もう一度お試しください。", pt: "O Windows não encontrou '{}'. Verifique se digitou o nome corretamente e tente novamente.", zh: "Windows 找不到“{}”。请检查名称拼写是否正确，然后重试。", file), MB_ICONERROR);
+        let message = winrust_common::tf!("Не удалось найти «{}». Проверьте имя и попробуйте ещё раз.", "Windows cannot find '{}'. Make sure you typed the name correctly, and then try again.", ja: "Windows が '{}' を見つけられません。名前が正しいか確認して、もう一度お試しください。", pt: "O Windows não encontrou '{}'. Verifique se digitou o nome corretamente e tente novamente.", zh: "Windows 找不到“{}”。请检查名称拼写是否正确，然后重试。", file);
+        ask_box(h, &format!("{message}\nWin32 error: {error}"), MB_OK | MB_ICONERROR);
+        // The user can correct the command without reopening Run.
     }
 }
 
